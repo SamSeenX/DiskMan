@@ -126,16 +126,20 @@ def _notify(progress_callback, stage, percent, detail):
         pass
 
 
-def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None):
+def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None, size_limit=None):
     """Run ffmpeg, streaming its -progress key=value blocks to the callback.
 
-    Returns (returncode, cancelled). `duration` (seconds, may be None) turns
-    out_time_us into a percent. Setting `cancel_event` terminates ffmpeg;
-    the caller then discards the partial temp file.
+    Returns (returncode, cancelled, oversize). `duration` (seconds, may be
+    None) turns out_time_us into a percent. Setting `cancel_event`
+    terminates ffmpeg; the caller then discards the partial temp file.
+    When `size_limit` is given and ffmpeg's reported output size passes
+    it, the encode is aborted early with oversize=True: the output file
+    only grows, so it can never end up smaller than the limit.
     """
     if cancel_event is not None and cancel_event.is_set():
-        return -1, True
+        return -1, True, False
     cancelled = False
+    oversize = False
     proc = None
     try:
         # stdin=DEVNULL: ffmpeg reads single-key commands from an inherited
@@ -185,9 +189,13 @@ def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None):
                 details.append(f"{_fmt_clock(out_us / 1_000_000)} / {_fmt_clock(duration)}")
             if block.get('speed') and block['speed'].strip() not in ('', 'N/A'):
                 details.append(block['speed'].strip())
+            oversize_now = False
             if block.get('total_size'):
                 try:
-                    details.append(f"out {_fmt_bytes(int(block['total_size']))}")
+                    total_size = int(block['total_size'])
+                    details.append(f"out {_fmt_bytes(total_size)}")
+                    if size_limit and total_size >= size_limit:
+                        oversize_now = True
                 except ValueError:
                     pass
             if percent and percent > 0.5:
@@ -195,26 +203,32 @@ def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None):
                 details.append(f"ETA {_fmt_clock(eta)}")
             pct_key = int(percent) if percent is not None else -1
             now = time.monotonic()
-            if value == 'end' or now - last_notify >= 0.2 or pct_key != last_pct:
+            if value == 'end' or oversize_now or now - last_notify >= 0.2 or pct_key != last_pct:
                 _notify(progress_callback, 'encoding', percent, ' · '.join(details))
                 last_notify = now
                 last_pct = pct_key
             block = {}
-        if cancelled:
+            if oversize_now:
+                # Output already reached the input size and only grows from
+                # here, so this encode can never commit. Stop it now.
+                oversize = True
+                proc.terminate()
+                break
+        if cancelled or oversize:
             try:
                 proc.wait(timeout=5)
             except Exception:
                 proc.kill()
         rc = proc.wait()
         drain.join(timeout=2)
-        return rc, cancelled
+        return rc, cancelled, oversize
     except Exception:
         if proc is not None:
             try:
                 proc.kill()
             except Exception:
                 pass
-        return -1, cancelled
+        return -1, cancelled, oversize
 
 
 def _videotoolbox_available(ffmpeg):
@@ -397,16 +411,26 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
         attempts = (True, False) if use_hw else (False,)
         returncode = -1
         encode_cancelled = False
-        for attempt_hw in attempts:
+        encode_oversize = False
+        for attempt_index, attempt_hw in enumerate(attempts):
             cmd = _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio,
                                     info, max_width, use_hw=attempt_hw)
             _notify(progress_callback, 'encoding', 0.0,
                     f"→ {container} {_encoder_label(container, crf, attempt_hw)}"
                     + (" · audio dropped" if audio == 'drop' else ""))
-            returncode, encode_cancelled = _run_ffmpeg(cmd, info.get('duration'),
-                                                       progress_callback, cancel_event)
+            returncode, encode_cancelled, encode_oversize = _run_ffmpeg(
+                cmd, info.get('duration'), progress_callback, cancel_event,
+                size_limit=orig_size)
             if encode_cancelled or (cancel_event is not None and cancel_event.is_set()):
                 return False, 0, 'cancelled'
+            if encode_oversize:
+                # Output reached the input size before finishing, so this
+                # attempt can never commit. A hardware oversize still gets
+                # its one software attempt (same limit); a final oversize
+                # is simply 'not smaller' — the temp is discarded below.
+                if attempt_index < len(attempts) - 1:
+                    continue
+                return False, 0, 'not_smaller'
             if returncode == 0 and os.path.exists(temp_out):
                 break
             # A failed hardware attempt falls through to the software retry;

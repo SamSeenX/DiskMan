@@ -11,9 +11,19 @@ from .utils import get_file_metadata
 SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 __version__ = "4.2.4-curses"
 
+# Returned by get_string_input when the user presses Backspace/Delete on an
+# empty answer box and the caller opted in via allow_back=True (wizard steps).
+INPUT_BACK = "\x00__INPUT_BACK__"
 
-def get_string_input(stdscr, prompt, default_val=None, autocomplete_path=False, initial_value=""):
-    """Safely reads string input from user in the curses footer line with optional default fallback. Supports ESC key to cancel and TAB autocompletion."""
+
+def get_string_input(stdscr, prompt, default_val=None, autocomplete_path=False, initial_value="", allow_back=False):
+    """Safely reads string input from user in the curses footer line with optional default fallback. Supports ESC key to cancel and TAB autocompletion.
+
+    When allow_back=True, pressing Backspace or Delete while the input box is
+    EMPTY returns INPUT_BACK instead of editing, so wizard-style callers can
+    step back to the previous question. With text typed, Backspace deletes
+    characters as usual (the cursor always sits at the end of the text).
+    """
     height, width = stdscr.getmaxyx()
     display_prompt = prompt
     if default_val is not None:
@@ -66,6 +76,14 @@ def get_string_input(stdscr, prompt, default_val=None, autocomplete_path=False, 
         elif ch in [curses.KEY_BACKSPACE, 127, 8]: # Backspace key triggers
             if len(input_str) > 0:
                 input_str = input_str[:-1]
+            elif allow_back:
+                # Empty box: nothing to delete, so signal "go back".
+                input_str = INPUT_BACK
+                break
+        elif ch == curses.KEY_DC: # Delete key (forward-delete; cursor sits at end, so only meaningful on empty input)
+            if not input_str and allow_back:
+                input_str = INPUT_BACK
+                break
         elif ch == 9: # TAB key (autocompletion)
             if autocomplete_path and input_str:
                 path_expanded = os.path.expanduser(input_str)

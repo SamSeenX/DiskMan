@@ -31,6 +31,7 @@ from lib.tui_draw import (
     draw_screen,
     show_modal_list,
     get_string_input,
+    INPUT_BACK,
     SPINNER_FRAMES,
     __version__
 )
@@ -85,31 +86,35 @@ _parse_workers = _make_int_parser(1, 32)
 _parse_crf = _make_int_parser(0, 51)
 
 
-def _ask_validated(stdscr, prompt, default_val, parse):
+def _ask_validated(stdscr, prompt, default_val, parse, allow_back=False):
     """Ask until input is valid, re-asking with an invalid-input notice; ESC (None) cancels.
 
     `parse` takes the lowercased/stripped input and returns (ok, result, error).
     Returns the parsed result, or None if the user cancels. Empty input never
     reaches `parse`: get_string_input substitutes `default_val` for it.
+    With allow_back=True, Backspace/Delete on an empty box returns INPUT_BACK
+    so the caller can step back to the previous question.
     """
     notice = ""
     while True:
-        raw = get_string_input(stdscr, notice + prompt, default_val=default_val)
+        raw = get_string_input(stdscr, notice + prompt, default_val=default_val, allow_back=allow_back)
         if raw is None:
             return None
+        if allow_back and raw == INPUT_BACK:
+            return INPUT_BACK
         ok, result, error = parse(raw.strip().lower())
         if ok:
             return result
         notice = f"⚠️ '{raw.strip()[:20]}' is invalid ({error}). Try again: "
 
 
-def _ask_choice(stdscr, prompt, default_val, mapping, expected):
+def _ask_choice(stdscr, prompt, default_val, mapping, expected, allow_back=False):
     """Ask until input is one of `mapping` keys; returns the mapped value or None on cancel."""
     def parse(value):
         if value in mapping:
             return True, mapping[value], ""
         return False, None, expected
-    return _ask_validated(stdscr, prompt, default_val, parse)
+    return _ask_validated(stdscr, prompt, default_val, parse, allow_back=allow_back)
 
 
 # Remembered compression-wizard choices, persisted like the theme cache
@@ -507,19 +512,11 @@ def curses_main(stdscr):
             # questions for images, video questions for videos, bail for neither);
             # a folder asks which media types to include.
             saved_defaults = load_compression_defaults()
-            # 1. Scope
-            scope = _ask_choice(stdscr, "Compress: [s]elected file, or [f]older?", saved_defaults['scope'],
-                                  {'s': 's', 'f': 'f'}, "enter s or f")
-            if scope is None:
-                status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
-
-            image_files = []
-            video_files = []
-            folder_path = None
-            target_root = None
-            recursive = False
+            # Answers so far; each prompt defaults to the last answer given
+            # (or the remembered choice), so Enter keeps it when stepping
+            # back and forward again. Backspace/Delete on an empty answer
+            # box goes back to the previous question; ESC cancels.
+            ans = dict(saved_defaults)
             # Track answers for "remember choices"; prompts a branch never asks
             # keep their loaded default.
             confirm_choice = saved_defaults['confirm']
@@ -531,185 +528,251 @@ def curses_main(stdscr):
             container_choice_saved = saved_defaults['video_container']
             crf_choice = saved_defaults['crf']
             audio_choice_saved = saved_defaults['video_audio']
+
+            scope = None
+            recursive = False
+            save_style = None
+            backup_loc = None
             out_format = None
             quality = None
             container = None
             crf = None
             audio_mode = None
+            max_width = 0
+            dry_run = False
+            workers = 1
+            remember = True
+            route = None
+            folder_path = None
+            target_root = None
+            image_files = []
+            video_files = []
+            selected_name = None
 
-            if scope == 's' and len(items) > 0:
-                name, _, is_dir, _, _ = items[selected_idx]
-                path = os.path.realpath(os.path.join(current_dir, name))
-                if is_dir:
-                    # 2. Confirm folder
-                    confirm_dir = _ask_validated(stdscr, f"Compress media inside folder '{name}'? ([y]es/[n]o)", saved_defaults['confirm'], _parse_yes_no)
-                    if confirm_dir is None or not confirm_dir:
-                        status_msg = "ℹ️ Compression canceled."
-                        status_msg_time = time.time()
-                        continue
-                    confirm_choice = 'y' if confirm_dir else 'n'
-                    # 3. Recursive
-                    recursive = _ask_validated(stdscr, "Compress recursively? ([y]es/[n]o)", saved_defaults['recursive'], _parse_yes_no)
-                    if recursive is None:
-                        status_msg = "ℹ️ Compression canceled."
-                        status_msg_time = time.time()
-                        continue
-                    recursive_choice = 'y' if recursive else 'n'
-                    folder_path = path
-                elif is_image_file(path):
-                    # The selected file itself picks the media type: no media prompt.
-                    image_files = [path]
-                    media_choice = 'i'
-                    target_root = os.path.dirname(path)
-                elif is_video_file(path):
-                    video_files = [path]
-                    media_choice = 'v'
-                    target_root = os.path.dirname(path)
+            def compute_route():
+                nonlocal route, folder_path, target_root, image_files, video_files, media_choice, selected_name
+                image_files = []
+                video_files = []
+                selected_name = None
+                if scope == 's' and len(items) > 0:
+                    name, _, is_dir, _, _ = items[selected_idx]
+                    path = os.path.realpath(os.path.join(current_dir, name))
+                    if is_dir:
+                        route = 'sel_dir'
+                        folder_path = path
+                        target_root = None
+                        selected_name = name
+                    elif is_image_file(path):
+                        route = 'sel_image'
+                        folder_path = None
+                        target_root = os.path.dirname(path)
+                        image_files = [path]
+                        media_choice = 'i'
+                    elif is_video_file(path):
+                        route = 'sel_video'
+                        folder_path = None
+                        target_root = os.path.dirname(path)
+                        video_files = [path]
+                        media_choice = 'v'
+                    else:
+                        route = 'unsupported'
+                        folder_path = None
+                        target_root = None
                 else:
-                    status_msg = "❌ Selected file is not a supported image or video format."
-                    status_msg_time = time.time()
+                    route = 'folder'
+                    folder_path = current_dir
+                    target_root = None
+
+            def prepare():
+                # (Re)gather files for the current scope/media/recursive answers
+                # and check the tools they need. Returns an error status or None.
+                nonlocal image_files, video_files, target_root
+                if route in ('folder', 'sel_dir'):
+                    target_root = folder_path
+                    image_files = gather_images(folder_path, recursive=recursive) if media_choice in ('i', 'b') else []
+                    video_files = gather_videos(folder_path, recursive=recursive) if media_choice in ('v', 'b') else []
+                if not image_files and not video_files:
+                    return "⚠️ No matching media files found."
+                if image_files and not check_and_install_pillow(stdscr, safe_addstr_fn=stdscr.addstr):
+                    return "❌ Error: Failed to import/install Pillow library."
+                if video_files and not ffmpeg_available():
+                    return "❌ ffmpeg/ffprobe not found. Install with: brew install ffmpeg"
+                return None
+
+            STEPS = ['scope', 'confirm', 'recursive', 'media', 'save_style', 'backup_loc',
+                     'format', 'quality', 'container', 'crf', 'audio',
+                     'max_width', 'dry_run', 'workers', 'remember']
+
+            def visible(step):
+                if step == 'confirm':
+                    return route == 'sel_dir'
+                if step in ('recursive', 'media'):
+                    return route in ('sel_dir', 'folder')
+                if step == 'backup_loc':
+                    return bool(recursive and save_style == 'o')
+                if step in ('format', 'quality'):
+                    return bool(image_files)
+                if step in ('container', 'crf', 'audio'):
+                    return bool(video_files)
+                return True
+
+            def find_step(start, direction):
+                i = start + direction
+                while 0 <= i < len(STEPS):
+                    if visible(STEPS[i]):
+                        return i
+                    i += direction
+                return None
+
+            wizard_aborted = False
+            step_idx = 0
+            while True:
+                step = STEPS[step_idx]
+                confirm_dir = None
+                media = None
+                if step == 'scope':
+                    scope = _ask_choice(stdscr, "Compress: [s]elected file, or [f]older?", ans['scope'],
+                                        {'s': 's', 'f': 'f'}, "enter s or f", allow_back=True)
+                    result = scope
+                elif step == 'confirm':
+                    confirm_dir = _ask_validated(stdscr, f"Compress media inside folder '{selected_name}'? ([y]es/[n]o)", ans['confirm'], _parse_yes_no, allow_back=True)
+                    result = confirm_dir
+                elif step == 'recursive':
+                    recursive = _ask_validated(stdscr, "Compress recursively? ([y]es/[n]o)", ans['recursive'], _parse_yes_no, allow_back=True)
+                    result = recursive
+                elif step == 'media':
+                    media = _ask_choice(stdscr, "Media to compress: [i]mages, [v]ideos, or [b]oth?", ans['media'],
+                                        {'i': 'i', 'image': 'i', 'images': 'i',
+                                         'v': 'v', 'video': 'v', 'videos': 'v',
+                                         'b': 'b', 'both': 'b', 'all': 'b'},
+                                        "enter i, v or b", allow_back=True)
+                    result = media
+                elif step == 'save_style':
+                    save_style = _ask_choice(stdscr, "Save: [o]riginals in subfolder, or [c]ompressed in subfolder? (o/c)", ans['save_style'],
+                                             {'o': 'o', 'originals': 'o', 'c': 'c', 'compressed': 'c'},
+                                             "enter o or c", allow_back=True)
+                    result = save_style
+                elif step == 'backup_loc':
+                    backup_loc = _ask_choice(stdscr, "Save originals in: [r]oot directory or [e]ach relative directory? (r/e)", ans['backup_loc'],
+                                             {'r': 'root', 'root': 'root', 'e': 'each', 'each': 'each', 'relative': 'each'},
+                                             "enter r or e", allow_back=True)
+                    result = backup_loc
+                elif step == 'format':
+                    out_format = _ask_choice(stdscr, "Output format ([w]ebp/[j]peg)", ans['format'],
+                                             {'w': 'webp', 'webp': 'webp', 'j': 'jpeg', 'jpeg': 'jpeg'},
+                                             "enter w or j", allow_back=True)
+                    result = out_format
+                elif step == 'quality':
+                    quality = _ask_validated(stdscr, "Compression quality (1-100)", str(ans['quality']), _parse_quality, allow_back=True)
+                    result = quality
+                elif step == 'container':
+                    container = _ask_choice(stdscr, "Video container ([m]p4/[w]ebm/m[k]v)", ans['video_container'],
+                                            {'m': 'mp4', 'mp4': 'mp4', 'w': 'webm', 'webm': 'webm', 'k': 'mkv', 'mkv': 'mkv'},
+                                            "enter m, w or k", allow_back=True)
+                    result = container
+                elif step == 'crf':
+                    crf = _ask_validated(stdscr, "Video quality CRF (0-51, lower is better)", str(ans['crf']), _parse_crf, allow_back=True)
+                    result = crf
+                elif step == 'audio':
+                    audio_mode = _ask_choice(stdscr, "Audio: [c]opy (keep), or [d]rop?", ans['video_audio'],
+                                             {'c': 'copy', 'copy': 'copy', 'keep': 'copy', 'd': 'drop', 'drop': 'drop', 'none': 'drop'},
+                                             "enter c or d", allow_back=True)
+                    result = audio_mode
+                elif step == 'max_width':
+                    max_width = _ask_validated(stdscr, "Max width in pixels (0 = keep original size)", str(ans['max_width']), _parse_max_width, allow_back=True)
+                    result = max_width
+                elif step == 'dry_run':
+                    dry_run = _ask_validated(stdscr, "Dry run only (no files changed)? ([y]es/[n]o)", ans['dry_run'], _parse_yes_no, allow_back=True)
+                    result = dry_run
+                elif step == 'workers':
+                    workers = _ask_validated(stdscr, "Parallel workers (1-32)", str(ans['workers']), _parse_workers, allow_back=True)
+                    result = workers
+                else:  # remember
+                    remember = _ask_validated(stdscr, "Remember these choices as defaults next time? ([y]es/[n]o)", ans['remember'], _parse_yes_no, allow_back=True)
+                    result = remember
+
+                if result is INPUT_BACK:
+                    prev_step = find_step(step_idx, -1)
+                    if prev_step is not None:
+                        step_idx = prev_step
                     continue
-            else:
-                # 3. Recursive
-                recursive = _ask_validated(stdscr, "Compress recursively? ([y]es/[n]o)", saved_defaults['recursive'], _parse_yes_no)
-                if recursive is None:
+                if result is None:
                     status_msg = "ℹ️ Compression canceled."
                     status_msg_time = time.time()
-                    continue
-                recursive_choice = 'y' if recursive else 'n'
-                folder_path = current_dir
+                    wizard_aborted = True
+                    break
 
-            if folder_path is not None:
-                # 4. Media types (folders only; a selected file already decided this)
-                media = _ask_choice(stdscr, "Media to compress: [i]mages, [v]ideos, or [b]oth?", saved_defaults['media'],
-                                    {'i': 'i', 'image': 'i', 'images': 'i',
-                                     'v': 'v', 'video': 'v', 'videos': 'v',
-                                     'b': 'b', 'both': 'b', 'all': 'b'},
-                                    "enter i, v or b")
-                if media is None:
-                    status_msg = "ℹ️ Compression canceled."
+                # Store the answer (also the default shown if revisited).
+                prepare_error = None
+                if step == 'scope':
+                    ans['scope'] = scope
+                    compute_route()
+                    if route == 'unsupported':
+                        status_msg = "❌ Selected file is not a supported image or video format."
+                        status_msg_time = time.time()
+                        wizard_aborted = True
+                        break
+                    if route in ('sel_image', 'sel_video'):
+                        prepare_error = prepare()
+                elif step == 'confirm':
+                    confirm_choice = 'y' if confirm_dir else 'n'
+                    ans['confirm'] = confirm_choice
+                    if not confirm_dir:
+                        status_msg = "ℹ️ Compression canceled."
+                        status_msg_time = time.time()
+                        wizard_aborted = True
+                        break
+                elif step == 'recursive':
+                    recursive_choice = 'y' if recursive else 'n'
+                    ans['recursive'] = recursive_choice
+                elif step == 'media':
+                    media_choice = media
+                    ans['media'] = media
+                    prepare_error = prepare()
+                elif step == 'save_style':
+                    ans['save_style'] = save_style
+                elif step == 'backup_loc':
+                    backup_loc_choice = 'r' if backup_loc == 'root' else 'e'
+                    ans['backup_loc'] = backup_loc_choice
+                elif step == 'format':
+                    format_choice = 'j' if out_format == 'jpeg' else 'w'
+                    ans['format'] = format_choice
+                elif step == 'quality':
+                    quality_choice = quality
+                    ans['quality'] = quality
+                elif step == 'container':
+                    container_choice_saved = {'mp4': 'm', 'webm': 'w', 'mkv': 'k'}[container]
+                    ans['video_container'] = container_choice_saved
+                elif step == 'crf':
+                    crf_choice = crf
+                    ans['crf'] = crf
+                elif step == 'audio':
+                    audio_choice_saved = 'c' if audio_mode == 'copy' else 'd'
+                    ans['video_audio'] = audio_choice_saved
+                elif step == 'max_width':
+                    ans['max_width'] = max_width
+                elif step == 'dry_run':
+                    ans['dry_run'] = 'y' if dry_run else 'n'
+                elif step == 'workers':
+                    ans['workers'] = workers
+                elif step == 'remember':
+                    ans['remember'] = 'y' if remember else 'n'
+
+                if prepare_error:
+                    status_msg = prepare_error
                     status_msg_time = time.time()
-                    continue
-                media_choice = media
-                target_root = folder_path
-                if media in ('i', 'b'):
-                    image_files = gather_images(folder_path, recursive=recursive)
-                if media in ('v', 'b'):
-                    video_files = gather_videos(folder_path, recursive=recursive)
+                    wizard_aborted = True
+                    break
 
-            if not image_files and not video_files:
-                status_msg = "⚠️ No matching media files found."
-                status_msg_time = time.time()
+                nxt_step = find_step(step_idx, 1)
+                if nxt_step is None:
+                    break
+                step_idx = nxt_step
+
+            if wizard_aborted:
                 continue
 
-            # Tools the chosen media types need (Pillow for images, ffmpeg for videos).
-            if image_files and not check_and_install_pillow(stdscr, safe_addstr_fn=stdscr.addstr):
-                status_msg = "❌ Error: Failed to import/install Pillow library."
-                status_msg_time = time.time()
-                continue
-            if video_files and not ffmpeg_available():
-                status_msg = "❌ ffmpeg/ffprobe not found. Install with: brew install ffmpeg"
-                status_msg_time = time.time()
-                continue
-
-            # 5. Save style (shared by both engines, asked once)
-            save_style = _ask_choice(stdscr, "Save: [o]riginals in subfolder, or [c]ompressed in subfolder? (o/c)", saved_defaults['save_style'],
-                                     {'o': 'o', 'originals': 'o', 'c': 'c', 'compressed': 'c'},
-                                     "enter o or c")
-            if save_style is None:
-                status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
-
-            compression_root = None
-            if recursive and save_style == 'o':
-                # 6. Backup location
-                backup_loc = _ask_choice(stdscr, "Save originals in: [r]oot directory or [e]ach relative directory? (r/e)", saved_defaults['backup_loc'],
-                                         {'r': 'root', 'root': 'root', 'e': 'each', 'each': 'each', 'relative': 'each'},
-                                         "enter r or e")
-                if backup_loc is None:
-                    status_msg = "ℹ️ Compression canceled."
-                    status_msg_time = time.time()
-                    continue
-                backup_loc_choice = 'r' if backup_loc == 'root' else 'e'
-                if backup_loc == 'root':
-                    compression_root = target_root
-
-            if image_files:
-                # 7a. Image output format
-                out_format = _ask_choice(stdscr, "Output format ([w]ebp/[j]peg)", saved_defaults['format'],
-                                         {'w': 'webp', 'webp': 'webp', 'j': 'jpeg', 'jpeg': 'jpeg'},
-                                         "enter w or j")
-                if out_format is None:
-                    status_msg = "ℹ️ Compression canceled."
-                    status_msg_time = time.time()
-                    continue
-                format_choice = 'j' if out_format == 'jpeg' else 'w'
-
-                # 7b. Image quality
-                quality = _ask_validated(stdscr, "Compression quality (1-100)", str(saved_defaults['quality']), _parse_quality)
-                if quality is None:
-                    status_msg = "ℹ️ Compression canceled."
-                    status_msg_time = time.time()
-                    continue
-                quality_choice = quality
-
-            if video_files:
-                # 8a. Video container
-                container = _ask_choice(stdscr, "Video container ([m]p4/[w]ebm/m[k]v)", saved_defaults['video_container'],
-                                        {'m': 'mp4', 'mp4': 'mp4', 'w': 'webm', 'webm': 'webm', 'k': 'mkv', 'mkv': 'mkv'},
-                                        "enter m, w or k")
-                if container is None:
-                    status_msg = "ℹ️ Compression canceled."
-                    status_msg_time = time.time()
-                    continue
-                container_choice_saved = {'mp4': 'm', 'webm': 'w', 'mkv': 'k'}[container]
-
-                # 8b. Video quality (CRF: lower = better quality, larger file)
-                crf = _ask_validated(stdscr, "Video quality CRF (0-51, lower is better)", str(saved_defaults['crf']), _parse_crf)
-                if crf is None:
-                    status_msg = "ℹ️ Compression canceled."
-                    status_msg_time = time.time()
-                    continue
-                crf_choice = crf
-
-                # 8c. Audio track
-                audio_mode = _ask_choice(stdscr, "Audio: [c]opy (keep), or [d]rop?", saved_defaults['video_audio'],
-                                         {'c': 'copy', 'copy': 'copy', 'keep': 'copy', 'd': 'drop', 'drop': 'drop', 'none': 'drop'},
-                                         "enter c or d")
-                if audio_mode is None:
-                    status_msg = "ℹ️ Compression canceled."
-                    status_msg_time = time.time()
-                    continue
-                audio_choice_saved = 'c' if audio_mode == 'copy' else 'd'
-
-            # 9. Max width (0 = keep original size; applies to images and videos)
-            max_width = _ask_validated(stdscr, "Max width in pixels (0 = keep original size)", str(saved_defaults['max_width']), _parse_max_width)
-            if max_width is None:
-                status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
-
-            # 10. Dry run (preview only, no files changed)
-            dry_run = _ask_validated(stdscr, "Dry run only (no files changed)? ([y]es/[n]o)", saved_defaults['dry_run'], _parse_yes_no)
-            if dry_run is None:
-                status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
-
-            # 11. Parallel workers
-            workers = _ask_validated(stdscr, "Parallel workers (1-32)", str(saved_defaults['workers']), _parse_workers)
-            if workers is None:
-                status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
-
-            # 12. Remember choices as defaults next time
-            remember = _ask_validated(stdscr, "Remember these choices as defaults next time? ([y]es/[n]o)", saved_defaults['remember'], _parse_yes_no)
-            if remember is None:
-                status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
+            compression_root = target_root if (recursive and save_style == 'o' and backup_loc == 'root') else None
 
             choices = {
                 'scope': scope,
@@ -1024,6 +1087,37 @@ def curses_main(stdscr):
             else:
                 status_msg = "ℹ️ Done. Original files were already smaller than compressed versions."
             status_msg_time = time.time()
+
+            # The result summary waits until the user acknowledges it with
+            # Enter: a long dry run's outcome must not flash past and auto-
+            # expire like ordinary status messages (the main loop clears
+            # those after 4s). Keys queued during the pass are flushed first
+            # so a stray Enter pressed mid-encode cannot dismiss it unread.
+            try:
+                draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                            status_msg + "  ⏎ Press Enter to continue")
+            except Exception:
+                pass
+            if hasattr(curses, 'flushinp'):
+                curses.flushinp()
+            stdscr.timeout(-1)
+            try:
+                while True:
+                    ack = stdscr.getch()
+                    if ack == curses.KEY_RESIZE:
+                        try:
+                            draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                        status_msg + "  ⏎ Press Enter to continue")
+                        except Exception:
+                            pass
+                        continue
+                    if ack in (10, 13, curses.KEY_ENTER, 27, ord(' ')):
+                        break
+            except KeyboardInterrupt:
+                pass
+            finally:
+                stdscr.timeout(100)
+            status_msg = None
 
         elif ch == curses.KEY_RESIZE: # Dynamically handles terminal window resizing
             stdscr.clear()
