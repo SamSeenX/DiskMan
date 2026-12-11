@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 
 try:
     from lib.image_compress import EXCLUDED_DIR_NAMES, copy_creation_time_macos
@@ -51,16 +52,17 @@ def ffmpeg_available():
 
 
 def probe_video(filepath):
-    """ffprobe the file; returns {'width', 'height', 'video_codec', 'audio_codec'} or None.
+    """ffprobe the file; returns {'width', 'height', 'video_codec', 'audio_codec', 'duration'}.
 
-    width/height/audio_codec are None when absent. Attached pictures (cover
-    art) don't count as a video stream. Returns None if ffprobe fails.
+    width/height/audio_codec/duration are None when absent. Attached pictures
+    (cover art) don't count as a video stream. Returns None if ffprobe fails.
+    duration is in seconds (float), from the video stream or the format.
     """
     try:
         result = subprocess.run(
             ['ffprobe', '-v', 'quiet', '-print_format', 'json',
              '-show_streams', '-show_format', filepath],
-            capture_output=True, text=True, timeout=120,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
         )
         if result.returncode != 0:
             return None
@@ -68,7 +70,7 @@ def probe_video(filepath):
     except Exception:
         return None
 
-    info = {'width': None, 'height': None, 'video_codec': None, 'audio_codec': None}
+    info = {'width': None, 'height': None, 'video_codec': None, 'audio_codec': None, 'duration': None}
     for stream in data.get('streams', []):
         codec_type = stream.get('codec_type')
         if codec_type == 'video' and stream.get('disposition', {}).get('attached_pic') != 1:
@@ -82,9 +84,134 @@ def probe_video(filepath):
                     info['height'] = int(stream.get('height') or 0) or None
                 except (TypeError, ValueError):
                     info['height'] = None
+                try:
+                    info['duration'] = float(stream.get('duration') or 0) or None
+                except (TypeError, ValueError):
+                    info['duration'] = None
         elif codec_type == 'audio' and info['audio_codec'] is None:
             info['audio_codec'] = stream.get('codec_name')
+    if info['duration'] is None:
+        try:
+            info['duration'] = float(data.get('format', {}).get('duration') or 0) or None
+        except (TypeError, ValueError):
+            info['duration'] = None
     return info
+
+
+def _fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f"{n:.0f} {unit}" if unit == 'B' else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def _fmt_clock(seconds):
+    seconds = int(max(0, round(float(seconds or 0))))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _notify(progress_callback, stage, percent, detail):
+    """Report progress to the UI; a broken callback must never break an encode."""
+    if progress_callback is None:
+        return
+    try:
+        progress_callback(stage, percent, detail)
+    except Exception:
+        pass
+
+
+def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None):
+    """Run ffmpeg, streaming its -progress key=value blocks to the callback.
+
+    Returns (returncode, cancelled). `duration` (seconds, may be None) turns
+    out_time_us into a percent. Setting `cancel_event` terminates ffmpeg;
+    the caller then discards the partial temp file.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return -1, True
+    cancelled = False
+    proc = None
+    try:
+        # stdin=DEVNULL: ffmpeg reads single-key commands from an inherited
+        # terminal stdin, which would steal keypresses (e.g. ESC-to-cancel)
+        # from the calling TUI.
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, bufsize=1)
+
+        def _drain_stderr():
+            try:
+                proc.stderr.read()
+            except Exception:
+                pass
+
+        drain = threading.Thread(target=_drain_stderr, daemon=True)
+        drain.start()
+
+        start = time.monotonic()
+        block = {}
+        last_notify = 0.0
+        last_pct = -1
+        max_out_us = 0  # ffmpeg can emit out_time going backwards mid-encode; clamp it
+        for line in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                proc.terminate()
+                break
+            line = line.strip()
+            if '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            block[key] = value
+            if key != 'progress':
+                continue
+            percent = None
+            try:
+                out_us = int(block.get('out_time_us') or block.get('out_time_ms') or 0)
+            except ValueError:
+                out_us = 0
+            max_out_us = max(max_out_us, out_us)
+            out_us = max_out_us
+            if duration and out_us:
+                percent = min(100.0, max(0.0, out_us / 1_000_000 / duration * 100))
+            details = []
+            if duration:
+                details.append(f"{_fmt_clock(out_us / 1_000_000)} / {_fmt_clock(duration)}")
+            if block.get('speed') and block['speed'].strip() not in ('', 'N/A'):
+                details.append(block['speed'].strip())
+            if block.get('total_size'):
+                try:
+                    details.append(f"out {_fmt_bytes(int(block['total_size']))}")
+                except ValueError:
+                    pass
+            if percent and percent > 0.5:
+                eta = (time.monotonic() - start) * (100 - percent) / percent
+                details.append(f"ETA {_fmt_clock(eta)}")
+            pct_key = int(percent) if percent is not None else -1
+            now = time.monotonic()
+            if value == 'end' or now - last_notify >= 0.2 or pct_key != last_pct:
+                _notify(progress_callback, 'encoding', percent, ' · '.join(details))
+                last_notify = now
+                last_pct = pct_key
+            block = {}
+        if cancelled:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        rc = proc.wait()
+        drain.join(timeout=2)
+        return rc, cancelled
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return -1, cancelled
 
 
 def _video_codec_args(container, crf):
@@ -113,7 +240,8 @@ def _audio_args(container, audio, audio_codec):
 
 
 def _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, max_width):
-    cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-i', filepath]
+    cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
+           '-y', '-i', filepath]
     cmd += _video_codec_args(container, crf)
     if max_width and info['width'] and info['width'] > max_width:
         # -2 keeps the scaled height even, which yuv420p requires; the comma
@@ -129,17 +257,22 @@ def _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, m
 
 
 def compress_single_video(filepath, container, crf, audio='copy', save_style='o',
-                          compression_root=None, max_width=0, dry_run=False):
+                          compression_root=None, max_width=0, dry_run=False,
+                          progress_callback=None, cancel_event=None):
     """Compress one video to a temp file first; only commit if the result is smaller.
 
     Returns (success, saved_bytes, reason) with reason in
     'ok' | 'not_smaller' | 'backup_exists' | 'output_exists' | 'collision'
-    | 'no_video' | 'no_ffmpeg' | 'error'.
+    | 'no_video' | 'no_ffmpeg' | 'cancelled' | 'error'.
     A pre-existing backup or output file is never overwritten or deleted.
 
     `max_width` > 0 downscales wider videos to that width (0 keeps original size).
     `audio` is 'copy' (keep, re-encoded only if the container can't hold the
     codec) or 'drop'. `dry_run` changes nothing on disk.
+    `progress_callback(stage, percent, detail)` reports 'probing' info, live
+    'encoding' percent (position/duration, speed, output size, ETA) and 'done'
+    sizes. Setting `cancel_event` mid-encode aborts with reason 'cancelled'
+    and the partial temp file is discarded.
     """
     container = container.lower()
     temp_out = None
@@ -158,6 +291,16 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
             return False, 0, 'error'
         if info['video_codec'] is None:
             return False, 0, 'no_video'
+
+        probe_parts = []
+        if info['width'] and info['height']:
+            probe_parts.append(f"{info['width']}×{info['height']}")
+        if info['video_codec']:
+            probe_parts.append(info['video_codec'])
+        probe_parts.append(_fmt_bytes(orig_size))
+        if info.get('duration'):
+            probe_parts.append(_fmt_clock(info['duration']))
+        _notify(progress_callback, 'probing', None, ' · '.join(probe_parts))
 
         ext = CONTAINER_EXTENSIONS.get(container, '.mp4')
         base_name_no_ext = os.path.splitext(filename)[0]
@@ -192,13 +335,19 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
         # The temp carries the output extension so ffmpeg infers the muxer.
         temp_out = os.path.join(parent_dir, f"{base_name_no_ext}{ext}.{os.getpid()}.{threading.get_ident()}.tmp")
         cmd = _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, max_width)
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0 or not os.path.exists(temp_out):
+        _notify(progress_callback, 'encoding', 0.0,
+                f"→ {container} CRF {crf}" + (" · audio dropped" if audio == 'drop' else ""))
+        returncode, encode_cancelled = _run_ffmpeg(cmd, info.get('duration'),
+                                                  progress_callback, cancel_event)
+        if encode_cancelled or (cancel_event is not None and cancel_event.is_set()):
+            return False, 0, 'cancelled'
+        if returncode != 0 or not os.path.exists(temp_out):
             return False, 0, 'error'
 
         temp_size = os.path.getsize(temp_out)
         if temp_size >= orig_size:
             return False, 0, 'not_smaller'
+        _notify(progress_callback, 'done', 100.0, f"{_fmt_bytes(orig_size)} → {_fmt_bytes(temp_size)}")
 
         if dry_run:
             # Preview only: temp is removed by the finally block, nothing committed.

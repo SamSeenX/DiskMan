@@ -7,8 +7,9 @@ import sys
 import curses
 import time
 import json
+import threading
 import humanize
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 # Import extracted modules
 from lib.theme import THEMES, apply_theme, load_theme_cache, save_theme_cache
@@ -737,72 +738,179 @@ def curses_main(stdscr):
             target_files.sort(key=lambda item: get_creation_time(item[1]))
 
             total_media = len(target_files)
-            compressed_count = 0
-            total_saved = 0
-            processed_count = 0
-            skip_reasons = {}
-            cancelled = False
+            pos_by_path = {path: idx + 1 for idx, (kind, path) in enumerate(target_files)}
+            is_parallel = workers > 1 and total_media > 1
 
-            def _record_result(result):
-                nonlocal compressed_count, total_saved, processed_count
-                success, saved_bytes, reason = result
-                processed_count += 1
-                if success:
-                    compressed_count += 1
-                    total_saved += saved_bytes
-                else:
-                    skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+            def _progress_bar(percent, width=18):
+                if percent is None:
+                    return '[' + '░' * width + ']'
+                filled = max(0, min(width, int(round(width * percent / 100))))
+                return '[' + '█' * filled + '░' * (width - filled) + ']'
 
-            def _run_media(item):
-                kind, filepath = item
-                if kind == 'image':
-                    return compress_single_image(filepath, out_format, quality, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=dry_run)
-                return compress_single_video(filepath, container, crf, audio=audio_mode, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=dry_run)
+            def _execute_pass(run_dry):
+                """Run one compression pass (dry or real); returns its stats dict."""
+                counters = {'compressed': 0, 'saved': 0, 'processed': 0}
+                pass_reasons = {}
+                pass_cancelled = False
+                action = "Dry-running" if run_dry else "Compressing"
+                cancel_event = threading.Event()
+                progress_lock = threading.Lock()
+                progress_state = {'label': '', 'percent': None, 'detail': '',
+                                  'last_draw': 0.0, 'last_pct': -1}
 
-            action = "Dry-running" if dry_run else "Compressing"
-            # Poll for ESC between files (timeout 0 = non-blocking getch);
-            # restore the main loop's timeout(100) afterwards.
-            stdscr.timeout(0)
-            try:
-                if workers > 1 and total_media > 1:
-                    draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
-                                f"⚙️ {action} media in parallel ({workers} workers)... ESC to cancel.")
-                    executor = ThreadPoolExecutor(max_workers=workers)
-                    futures = {executor.submit(_run_media, item): item[1] for item in target_files}
-                    recorded = set()
+                def _poll_esc():
+                    # A timeout(0) getch between refreshes can lose a pending
+                    # ESC (ncurses resets its disambiguation timer on refresh);
+                    # a short blocking wait is the reliable pattern, as used
+                    # by the wizard prompts. Returns True if ESC was pressed.
+                    stdscr.timeout(100)
                     try:
-                        for future in as_completed(futures):
-                            if stdscr.getch() == 27:  # ESC cancels remaining work
-                                cancelled = True
-                                for pending in futures:
-                                    pending.cancel()
-                                break
-                            recorded.add(future)
-                            _record_result(future.result())
-                            draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
-                                        f"⚙️ {action} media {processed_count}/{total_media}... ESC to cancel.")
+                        return stdscr.getch() == 27
                     finally:
-                        executor.shutdown(wait=True)
-                    if cancelled:
-                        # Count anything that finished while shutting down but was not yet recorded.
-                        for future in futures:
-                            if future in recorded or future.cancelled() or not future.done():
-                                continue
-                            try:
-                                _record_result(future.result())
-                            except Exception:
-                                pass
-                else:
-                    for idx, (kind, filepath) in enumerate(target_files):
-                        if stdscr.getch() == 27:  # ESC cancels remaining files
-                            cancelled = True
-                            break
-                        # Live status indicator
-                        progress_msg = f"⚙️ {action} {kind} {idx+1}/{total_media}... ({os.path.basename(filepath)})"
-                        draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, progress_msg)
-                        _record_result(_run_media((kind, filepath)))
-            finally:
-                stdscr.timeout(100)
+                        stdscr.timeout(0)
+
+                def _record_result(result):
+                    success, saved_bytes, reason = result
+                    if reason == 'cancelled':
+                        return  # aborted mid-encode: not processed, not a skip
+                    counters['processed'] += 1
+                    if success:
+                        counters['compressed'] += 1
+                        counters['saved'] += saved_bytes
+                    else:
+                        pass_reasons[reason] = pass_reasons.get(reason, 0) + 1
+
+                def _draw_progress(force=False):
+                    now = time.monotonic()
+                    with progress_lock:
+                        label = progress_state['label']
+                        percent = progress_state['percent']
+                        detail = progress_state['detail']
+                        pct_key = int(percent) if percent is not None else -1
+                        if not force and pct_key == progress_state['last_pct'] \
+                                and now - progress_state['last_draw'] < 0.25:
+                            return
+                        progress_state['last_draw'] = now
+                        progress_state['last_pct'] = pct_key
+                    if not label:
+                        draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                    f"⚙️ {action} media {counters['processed']}/{total_media}... ESC to cancel.")
+                        return
+                    msg = f"⚙️ {label}"
+                    if percent is not None:
+                        msg += f" {_progress_bar(percent)} {percent:.0f}%"
+                    if detail:
+                        msg += f" · {detail}"
+                    msg += " · ESC to cancel."
+                    draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, msg)
+
+                def _make_cb(kind, filepath):
+                    base = os.path.basename(filepath)
+                    pos = pos_by_path.get(filepath, '?')
+
+                    def cb(stage, percent, detail):
+                        with progress_lock:
+                            progress_state['label'] = f"{action} {kind} {pos}/{total_media} ({base})"
+                            progress_state['percent'] = percent
+                            progress_state['detail'] = detail or ''
+                        if not is_parallel:
+                            # Sequential runs execute on this thread, so the callback
+                            # can poll ESC (aborting a running encode) and redraw live.
+                            if _poll_esc():
+                                cancel_event.set()
+                            _draw_progress()
+                        # Parallel callbacks only update shared state (curses is not
+                        # thread-safe); the wait loop below redraws periodically.
+                    return cb
+
+                def _run_media(item):
+                    kind, filepath = item
+                    cb = _make_cb(kind, filepath)
+                    if kind == 'image':
+                        return compress_single_image(filepath, out_format, quality, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=run_dry, progress_callback=cb)
+                    return compress_single_video(filepath, container, crf, audio=audio_mode, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=run_dry, progress_callback=cb, cancel_event=cancel_event)
+
+                # Poll for ESC between files (timeout 0 = non-blocking getch);
+                # restore the main loop's timeout(100) afterwards.
+                # Shorten ESCDELAY while polling: at the default 1000ms a
+                # refresh between getch polls keeps resetting ncurses' ESC
+                # disambiguation timer, so a lone ESC is never delivered.
+                if hasattr(curses, 'set_escdelay'):
+                    curses.set_escdelay(25)
+                stdscr.timeout(0)
+                try:
+                    if is_parallel:
+                        draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                    f"⚙️ {action} media in parallel ({workers} workers)... ESC to cancel.")
+                        executor = ThreadPoolExecutor(max_workers=workers)
+                        futures = {executor.submit(_run_media, item): item[1] for item in target_files}
+                        recorded = set()
+                        pending = set(futures)
+                        try:
+                            while pending:
+                                done_futures, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                                if _poll_esc():  # ESC cancels remaining work
+                                    pass_cancelled = True
+                                    cancel_event.set()
+                                    for pending_future in pending:
+                                        pending_future.cancel()
+                                    break
+                                for future in done_futures:
+                                    recorded.add(future)
+                                    _record_result(future.result())
+                                _draw_progress(force=bool(done_futures))
+                        finally:
+                            executor.shutdown(wait=True)
+                        if pass_cancelled:
+                            # Count anything that finished while shutting down but was not yet recorded.
+                            for future in futures:
+                                if future in recorded or future.cancelled() or not future.done():
+                                    continue
+                                try:
+                                    _record_result(future.result())
+                                except Exception:
+                                    pass
+                    else:
+                        for idx, (kind, filepath) in enumerate(target_files):
+                            if cancel_event.is_set() or _poll_esc():  # ESC cancels remaining files
+                                pass_cancelled = True
+                                break
+                            # Live status indicator
+                            progress_msg = f"⚙️ {action} {kind} {idx+1}/{total_media}... ({os.path.basename(filepath)})"
+                            draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, progress_msg)
+                            result = _run_media((kind, filepath))
+                            _record_result(result)
+                            if result[2] == 'cancelled' or cancel_event.is_set():
+                                pass_cancelled = True
+                                break
+                finally:
+                    stdscr.timeout(100)
+                    if hasattr(curses, 'set_escdelay'):
+                        curses.set_escdelay(1000)
+                return {
+                    'cancelled': pass_cancelled,
+                    'compressed': counters['compressed'],
+                    'saved': counters['saved'],
+                    'processed': counters['processed'],
+                    'reasons': pass_reasons,
+                }
+
+            stats = _execute_pass(dry_run)
+
+            # A finished dry run shows its results, then offers to compress
+            # for real with the same choices.
+            if dry_run and not stats['cancelled'] and stats['compressed'] > 0:
+                proceed_msg = (f"🧪 Would compress {stats['compressed']}/{total_media} media, "
+                               f"save ~{humanize.naturalsize(stats['saved'])}. Real run now? ([y]es/[n]o)")
+                if _ask_validated(stdscr, proceed_msg, 'n', _parse_yes_no):
+                    stats = _execute_pass(False)
+                    dry_run = False
+
+            cancelled = stats['cancelled']
+            compressed_count = stats['compressed']
+            total_saved = stats['saved']
+            processed_count = stats['processed']
+            skip_reasons = stats['reasons']
 
             reason_labels = {
                 'not_smaller': 'not smaller',
@@ -812,6 +920,7 @@ def curses_main(stdscr):
                 'animated': 'animated (skipped)',
                 'no_video': 'no video stream',
                 'no_ffmpeg': 'ffmpeg not found',
+                'cancelled': 'canceled',
                 'error': 'failed',
             }
             skip_detail = ", ".join(f"{count} {reason_labels.get(r, r)}" for r, count in skip_reasons.items())

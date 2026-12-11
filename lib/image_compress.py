@@ -17,6 +17,24 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff'}
 # (jpeg/webp = image c-mode outputs, mp4/webm/mkv = video c-mode outputs.)
 EXCLUDED_DIR_NAMES = {'originals', 'jpeg', 'webp', 'mp4', 'webm', 'mkv'}
 
+
+def _fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f"{n:.0f} {unit}" if unit == 'B' else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def _notify_progress(progress_callback, stage, percent, detail):
+    """Report progress to the UI; a broken callback must never break a save."""
+    if progress_callback is None:
+        return
+    try:
+        progress_callback(stage, percent, detail)
+    except Exception:
+        pass
+
 SCANNING_MESSAGES = [
     (0, "Starting up... 🚀"),
     (1, "Counting your files... 🧛"),
@@ -186,7 +204,7 @@ def _save_kwargs(out_format, quality, img_mode, exif_bytes, icc_profile):
 
 
 def compress_single_image(filepath, out_format, quality, save_style='o', compression_root=None,
-                          max_width=0, dry_run=False):
+                          max_width=0, dry_run=False, progress_callback=None):
     """Compress one image to a temp file first; only commit if the result is smaller.
 
     Returns (success, saved_bytes, reason) with reason in
@@ -242,16 +260,23 @@ def compress_single_image(filepath, out_format, quality, save_style='o', compres
         with Image.open(filepath) as img:
             if getattr(img, 'is_animated', False):
                 return False, 0, 'animated'
+            _notify_progress(progress_callback, 'reading', None,
+                             f"{img.size[0]}×{img.size[1]} · {_fmt_bytes(orig_size)}")
             img = ImageOps.exif_transpose(img)
             img, resized = _resize_to_max_width(img, max_width)
             drop_tags = (274, 513, 514, 256, 257) if resized else (274, 513, 514)
             exif_bytes, icc_profile = _extract_exif_icc(img, drop_tags=drop_tags)
             img = _prepare_for_save(img, out_format)
+            _notify_progress(progress_callback, 'saving', None,
+                             f"{img.size[0]}×{img.size[1]} · {out_format.upper()} q{quality}"
+                             + (f" · resized to {max_width}px" if resized else ""))
             img.save(temp_out, **_save_kwargs(out_format, quality, img.mode, exif_bytes, icc_profile))
 
         temp_size = os.path.getsize(temp_out)
         if temp_size >= orig_size:
             return False, 0, 'not_smaller'
+        _notify_progress(progress_callback, 'done', 100.0,
+                         f"{_fmt_bytes(orig_size)} → {_fmt_bytes(temp_size)}")
 
         if dry_run:
             # Preview only: temp is removed by the finally block, nothing committed.
