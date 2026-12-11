@@ -84,6 +84,7 @@ def _make_int_parser(low, high):
 _parse_max_width = _make_int_parser(0, 100000)
 _parse_workers = _make_int_parser(1, 32)
 _parse_crf = _make_int_parser(0, 51)
+_parse_target_pct = _make_int_parser(10, 100)
 
 
 def _ask_validated(stdscr, prompt, default_val, parse, allow_back=False):
@@ -126,16 +127,26 @@ _COMPRESSION_BUILTIN_DEFAULTS = {
     'quality': 69, 'save_style': 'o', 'backup_loc': 'r',
     'max_width': 0, 'dry_run': 'n', 'workers': 1, 'remember': 'y',
     'media': 'i', 'video_container': 'm', 'crf': 23, 'video_audio': 'c',
+    # Video codec/sizing default to the smaller HEVC + capped-bitrate path
+    # (Mac/modern-device optimized); 'u' is universal H.264 for TV/older
+    # devices, 'w' is VP9/WebM. Older saved files without these keys migrate
+    # to these built-ins.
+    'video_codec': 'h', 'video_sizing': 'b', 'target_pct': 55,
+    # Opt-in: keep video outputs that come out larger than the input
+    # (e.g. HEVC→H.264 for a TV that can't play HEVC). Default off.
+    'allow_larger': 'n',
 }
 _COMPRESSION_CHOICE_VALUES = {
     'scope': {'s', 'f'}, 'confirm': {'y', 'n'}, 'recursive': {'y', 'n'},
     'format': {'j', 'w'}, 'save_style': {'o', 'c'}, 'backup_loc': {'r', 'e'},
     'dry_run': {'y', 'n'}, 'remember': {'y', 'n'},
     'media': {'i', 'v', 'b'}, 'video_container': {'m', 'w', 'k'},
-    'video_audio': {'c', 'd'},
+    'video_audio': {'c', 'd'}, 'video_codec': {'h', 'u', 'w'},
+    'video_sizing': {'b', 'c'}, 'allow_larger': {'y', 'n'},
 }
 _COMPRESSION_INT_RANGES = {
     'quality': (1, 100), 'max_width': (0, 100000), 'workers': (1, 32), 'crf': (0, 51),
+    'target_pct': (10, 100),
 }
 
 
@@ -528,6 +539,12 @@ def curses_main(stdscr):
             container_choice_saved = saved_defaults['video_container']
             crf_choice = saved_defaults['crf']
             audio_choice_saved = saved_defaults['video_audio']
+            codec_choice_saved = saved_defaults['video_codec']
+            sizing_choice_saved = saved_defaults['video_sizing']
+            target_pct_choice = saved_defaults['target_pct']
+            allow_larger_choice = saved_defaults['allow_larger']
+            _CODEC_FROM_SHORT = {'h': 'hevc', 'u': 'avc', 'w': 'vp9'}
+            _SIZING_FROM_SHORT = {'b': 'bitrate', 'c': 'crf'}
 
             scope = None
             recursive = False
@@ -537,6 +554,10 @@ def curses_main(stdscr):
             quality = None
             container = None
             crf = None
+            video_codec = _CODEC_FROM_SHORT[codec_choice_saved]
+            video_sizing_mode = _SIZING_FROM_SHORT[sizing_choice_saved]
+            target_pct = target_pct_choice
+            allow_larger = False
             audio_mode = None
             max_width = 0
             dry_run = False
@@ -600,7 +621,8 @@ def curses_main(stdscr):
                 return None
 
             STEPS = ['scope', 'confirm', 'recursive', 'media', 'save_style', 'backup_loc',
-                     'format', 'quality', 'container', 'crf', 'audio',
+                     'format', 'quality', 'video_codec', 'container', 'video_sizing',
+                     'crf', 'target_pct', 'audio', 'allow_larger',
                      'max_width', 'dry_run', 'workers', 'remember']
 
             def visible(step):
@@ -612,8 +634,15 @@ def curses_main(stdscr):
                     return bool(recursive and save_style == 'o')
                 if step in ('format', 'quality'):
                     return bool(image_files)
-                if step in ('container', 'crf', 'audio'):
+                if step in ('video_codec', 'video_sizing', 'audio', 'allow_larger'):
                     return bool(video_files)
+                if step == 'container':
+                    # VP9 forces WebM; HEVC still lets the user pick mp4/mkv.
+                    return bool(video_files) and video_codec != 'vp9'
+                if step == 'crf':
+                    return bool(video_files) and video_sizing_mode == 'crf'
+                if step == 'target_pct':
+                    return bool(video_files) and video_sizing_mode == 'bitrate'
                 return True
 
             def find_step(start, direction):
@@ -665,19 +694,41 @@ def curses_main(stdscr):
                 elif step == 'quality':
                     quality = _ask_validated(stdscr, "Compression quality (1-100)", str(ans['quality']), _parse_quality, allow_back=True)
                     result = quality
+                elif step == 'video_codec':
+                    video_codec = _ask_choice(stdscr, "Codec: [h]EVC smaller (Mac/modern; some TVs can't play) or [u]niversal H.264 (TV-safe)? [w]ebm/VP9?", ans['video_codec'],
+                                              {'h': 'hevc', 'hevc': 'hevc', 'u': 'avc', 'a': 'avc', 'h264': 'avc', 'universal': 'avc', 'w': 'vp9', 'vp9': 'vp9', 'webm': 'vp9'},
+                                              "enter h, u or w", allow_back=True)
+                    result = video_codec
                 elif step == 'container':
-                    container = _ask_choice(stdscr, "Video container ([m]p4/[w]ebm/m[k]v)", ans['video_container'],
-                                            {'m': 'mp4', 'mp4': 'mp4', 'w': 'webm', 'webm': 'webm', 'k': 'mkv', 'mkv': 'mkv'},
-                                            "enter m, w or k", allow_back=True)
+                    if video_codec == 'hevc':
+                        container_default = 'm' if ans['video_container'] == 'w' else ans['video_container']
+                        container = _ask_choice(stdscr, "Video container ([m]p4/m[k]v)", container_default,
+                                                {'m': 'mp4', 'mp4': 'mp4', 'k': 'mkv', 'mkv': 'mkv'},
+                                                "enter m or k", allow_back=True)
+                    else:
+                        container = _ask_choice(stdscr, "Video container ([m]p4/[w]ebm/m[k]v)", ans['video_container'],
+                                                {'m': 'mp4', 'mp4': 'mp4', 'w': 'webm', 'webm': 'webm', 'k': 'mkv', 'mkv': 'mkv'},
+                                                "enter m, w or k", allow_back=True)
                     result = container
+                elif step == 'video_sizing':
+                    video_sizing_mode = _ask_choice(stdscr, "Size videos by: [b]itrate (% of source) or [c]RF quality?", ans['video_sizing'],
+                                                    {'b': 'bitrate', 'bitrate': 'bitrate', 'c': 'crf', 'crf': 'crf'},
+                                                    "enter b or c", allow_back=True)
+                    result = video_sizing_mode
                 elif step == 'crf':
                     crf = _ask_validated(stdscr, "Video quality CRF (0-51, lower is better)", str(ans['crf']), _parse_crf, allow_back=True)
                     result = crf
+                elif step == 'target_pct':
+                    target_pct = _ask_validated(stdscr, "Target bitrate as % of source video bitrate (10-100)", str(ans['target_pct']), _parse_target_pct, allow_back=True)
+                    result = target_pct
                 elif step == 'audio':
                     audio_mode = _ask_choice(stdscr, "Audio: [c]opy (keep), or [d]rop?", ans['video_audio'],
                                              {'c': 'copy', 'copy': 'copy', 'keep': 'copy', 'd': 'drop', 'drop': 'drop', 'none': 'drop'},
                                              "enter c or d", allow_back=True)
                     result = audio_mode
+                elif step == 'allow_larger':
+                    allow_larger = _ask_validated(stdscr, "⚠️ Allow outputs LARGER than inputs (e.g. HEVC→H.264 for TV)? ([y]es/[n]o)", ans['allow_larger'], _parse_yes_no, allow_back=True)
+                    result = allow_larger
                 elif step == 'max_width':
                     max_width = _ask_validated(stdscr, "Max width in pixels (0 = keep original size)", str(ans['max_width']), _parse_max_width, allow_back=True)
                     result = max_width
@@ -740,15 +791,34 @@ def curses_main(stdscr):
                 elif step == 'quality':
                     quality_choice = quality
                     ans['quality'] = quality
+                elif step == 'video_codec':
+                    codec_choice_saved = {'hevc': 'h', 'avc': 'u', 'vp9': 'w'}[video_codec]
+                    ans['video_codec'] = codec_choice_saved
+                    if video_codec == 'vp9':
+                        container = 'webm'
+                        container_choice_saved = 'w'
+                        ans['video_container'] = 'w'
+                    elif video_codec == 'hevc' and ans['video_container'] == 'w':
+                        ans['video_container'] = 'm'
+                        container_choice_saved = 'm'
                 elif step == 'container':
                     container_choice_saved = {'mp4': 'm', 'webm': 'w', 'mkv': 'k'}[container]
                     ans['video_container'] = container_choice_saved
+                elif step == 'video_sizing':
+                    sizing_choice_saved = 'b' if video_sizing_mode == 'bitrate' else 'c'
+                    ans['video_sizing'] = sizing_choice_saved
                 elif step == 'crf':
                     crf_choice = crf
                     ans['crf'] = crf
+                elif step == 'target_pct':
+                    target_pct_choice = target_pct
+                    ans['target_pct'] = target_pct
                 elif step == 'audio':
                     audio_choice_saved = 'c' if audio_mode == 'copy' else 'd'
                     ans['video_audio'] = audio_choice_saved
+                elif step == 'allow_larger':
+                    allow_larger_choice = 'y' if allow_larger else 'n'
+                    ans['allow_larger'] = allow_larger_choice
                 elif step == 'max_width':
                     ans['max_width'] = max_width
                 elif step == 'dry_run':
@@ -790,6 +860,10 @@ def curses_main(stdscr):
                 'video_container': container_choice_saved,
                 'crf': crf_choice,
                 'video_audio': audio_choice_saved,
+                'video_codec': codec_choice_saved,
+                'video_sizing': sizing_choice_saved,
+                'target_pct': target_pct_choice,
+                'allow_larger': allow_larger_choice,
             }
             if remember:
                 save_compression_defaults(choices)
@@ -933,7 +1007,7 @@ def curses_main(stdscr):
                     cb = _make_cb(kind, filepath)
                     if kind == 'image':
                         return compress_single_image(filepath, out_format, quality, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=run_dry, progress_callback=cb)
-                    return compress_single_video(filepath, container, crf, audio=audio_mode, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=run_dry, progress_callback=cb, cancel_event=cancel_event)
+                    return compress_single_video(filepath, container, crf if crf is not None else crf_choice, audio=audio_mode, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=run_dry, progress_callback=cb, cancel_event=cancel_event, codec=video_codec, sizing=video_sizing_mode, target_pct=target_pct, allow_larger=allow_larger_choice == 'y')
 
                 # Poll for ESC between files (timeout 0 = non-blocking getch);
                 # restore the main loop's timeout(100) afterwards.
@@ -1022,6 +1096,15 @@ def curses_main(stdscr):
                     'reasons': pass_reasons,
                 }
 
+            def _saved_phrase(amount, is_dry, approx=False):
+                # Negative totals (allow-larger re-encodes) read as growth,
+                # not a nonsensical negative saving.
+                size = humanize.naturalsize(abs(amount))
+                tilde = '~' if approx else ''
+                if amount >= 0:
+                    return f"Would save {tilde}{size}." if is_dry else f"Saved {size}."
+                return f"Would grow by {tilde}{size}." if is_dry else f"Grew by {size}."
+
             stats = _execute_pass(dry_run)
 
             # A finished dry run shows its results, then offers to compress
@@ -1034,8 +1117,8 @@ def curses_main(stdscr):
                 # consume a stale key instantly and appear to vanish.
                 if hasattr(curses, 'flushinp'):
                     curses.flushinp()
-                proceed_msg = (f"🧪 Would compress {stats['compressed']}/{total_media} media, "
-                               f"save ~{humanize.naturalsize(stats['saved'])}. Real run now? ([y]es/[n]o)")
+                proceed_msg = (f"🧪 Would compress {stats['compressed']}/{total_media} media. "
+                               f"{_saved_phrase(stats['saved'], True, approx=True)} Real run now? ([y]es/[n]o)")
                 if _ask_validated(stdscr, proceed_msg, 'n', _parse_yes_no):
                     stats = _execute_pass(False)
                     dry_run = False
@@ -1062,15 +1145,14 @@ def curses_main(stdscr):
                 verb = "Dry run canceled" if dry_run else "Compression canceled"
                 status_msg = f"ℹ️ {verb} after {processed_count}/{total_media} media."
                 if compressed_count > 0:
-                    amount = humanize.naturalsize(total_saved)
-                    status_msg += f" Would save {amount}." if dry_run else f" Saved {amount}."
+                    status_msg += f" {_saved_phrase(total_saved, dry_run)}"
                     if not dry_run:
                         items = du_cache.scan_directory_tree(current_dir)
                 if skip_detail:
                     status_msg += f" Skipped: {skip_detail}."
             elif dry_run:
                 if compressed_count > 0:
-                    status_msg = f"🧪 Dry run done! Would compress {compressed_count}/{total_media} media. Would save ~{humanize.naturalsize(total_saved)}. No files changed."
+                    status_msg = f"🧪 Dry run done! Would compress {compressed_count}/{total_media} media. {_saved_phrase(total_saved, True, approx=True)} No files changed."
                     if skip_detail:
                         status_msg += f" Skipped: {skip_detail}."
                 elif skip_detail:
@@ -1078,7 +1160,7 @@ def curses_main(stdscr):
                 else:
                     status_msg = "🧪 Dry run done. No files changed."
             elif compressed_count > 0:
-                status_msg = f"✅ Done! Compressed {compressed_count}/{total_media} media. Saved {humanize.naturalsize(total_saved)}."
+                status_msg = f"✅ Done! Compressed {compressed_count}/{total_media} media. {_saved_phrase(total_saved, False)}"
                 if skip_detail:
                     status_msg += f" Skipped: {skip_detail}."
                 items = du_cache.scan_directory_tree(current_dir)

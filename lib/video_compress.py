@@ -55,11 +55,13 @@ def ffmpeg_available():
 
 
 def probe_video(filepath):
-    """ffprobe the file; returns {'width', 'height', 'video_codec', 'audio_codec', 'duration'}.
+    """ffprobe the file; returns width/height/codecs/duration/bitrates.
 
-    width/height/audio_codec/duration are None when absent. Attached pictures
-    (cover art) don't count as a video stream. Returns None if ffprobe fails.
-    duration is in seconds (float), from the video stream or the format.
+    width/height/audio_codec/duration/bitrates are None when absent
+    (bitrates are bits/sec from ffprobe and may be 0/missing on some files).
+    Attached pictures (cover art) don't count as a video stream. Returns None
+    if ffprobe fails. duration is in seconds (float), from the video stream
+    or the format.
     """
     try:
         result = subprocess.run(
@@ -73,7 +75,8 @@ def probe_video(filepath):
     except Exception:
         return None
 
-    info = {'width': None, 'height': None, 'video_codec': None, 'audio_codec': None, 'duration': None}
+    info = {'width': None, 'height': None, 'video_codec': None, 'audio_codec': None,
+            'duration': None, 'video_bitrate': None, 'audio_bitrate': None}
     for stream in data.get('streams', []):
         codec_type = stream.get('codec_type')
         if codec_type == 'video' and stream.get('disposition', {}).get('attached_pic') != 1:
@@ -91,8 +94,16 @@ def probe_video(filepath):
                     info['duration'] = float(stream.get('duration') or 0) or None
                 except (TypeError, ValueError):
                     info['duration'] = None
+                try:
+                    info['video_bitrate'] = int(stream.get('bit_rate') or 0) or None
+                except (TypeError, ValueError):
+                    info['video_bitrate'] = None
         elif codec_type == 'audio' and info['audio_codec'] is None:
             info['audio_codec'] = stream.get('codec_name')
+            try:
+                info['audio_bitrate'] = int(stream.get('bit_rate') or 0) or None
+            except (TypeError, ValueError):
+                info['audio_bitrate'] = None
     if info['duration'] is None:
         try:
             info['duration'] = float(data.get('format', {}).get('duration') or 0) or None
@@ -237,28 +248,30 @@ def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None, size_l
         return -1, cancelled, oversize
 
 
-def _videotoolbox_available(ffmpeg):
-    """True when this ffmpeg build lists the macOS VideoToolbox H.264 encoder.
+def _videotoolbox_available(ffmpeg, encoder='h264_videotoolbox'):
+    """True when this ffmpeg build lists the given VideoToolbox encoder.
 
-    The result is cached per ffmpeg path: a batch may compress many files,
-    and asking `ffmpeg -encoders` once is enough. Listing the encoder does
-    not guarantee a hardware session for every odd input, so callers still
-    fall back to libx264 if a hardware encode fails to start/complete.
+    The result is cached per (ffmpeg path, encoder): a batch may compress
+    many files, and asking `ffmpeg -encoders` once per encoder is enough.
+    Listing the encoder does not guarantee a hardware session for every odd
+    input, so callers still fall back to a software encoder if a hardware
+    encode fails to start/complete.
     """
     if sys.platform != 'darwin':
         return False
-    if ffmpeg in _VIDEOTOOLBOX_CACHE:
-        return _VIDEOTOOLBOX_CACHE[ffmpeg]
+    cache_key = (ffmpeg, encoder)
+    if cache_key in _VIDEOTOOLBOX_CACHE:
+        return _VIDEOTOOLBOX_CACHE[cache_key]
     available = False
     try:
         result = subprocess.run(
             [ffmpeg, '-hide_banner', '-encoders'],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
         )
-        available = 'h264_videotoolbox' in result.stdout
+        available = encoder in result.stdout
     except Exception:
         available = False
-    _VIDEOTOOLBOX_CACHE[ffmpeg] = available
+    _VIDEOTOOLBOX_CACHE[cache_key] = available
     return available
 
 
@@ -274,27 +287,77 @@ def _videotoolbox_quality(crf):
     return max(5, min(98, round(108 - 2 * crf)))
 
 
-def _video_codec_args(container, crf, use_hw=False):
-    if container == 'webm':
+def _bitrate_args(target_kbps):
+    """Capped bitrate args shared by the bitrate-target sizing mode."""
+    target_kbps = max(50, int(target_kbps or 0))
+    return ['-b:v', f'{target_kbps}k',
+            '-maxrate', f'{max(60, int(target_kbps * 1.25))}k',
+            '-bufsize', f'{max(100, int(target_kbps * 2.2))}k']
+
+
+def _video_codec_args(container, crf, use_hw=False, codec='avc', sizing='crf', target_kbps=None):
+    """ffmpeg video-codec args for one encode attempt.
+
+    codec: 'avc' (universal H.264), 'hevc' (Mac/Apple-optimized; the
+    smaller option, but not every TV/older device plays it), or 'vp9'.
+    sizing: 'crf' (quality-based; VideoToolbox maps CRF to -q:v) or
+    'bitrate' (explicit capped target_kbps, from the user's scripts).
+    Defaults preserve the historical H.264/CRF behaviour for API callers;
+    the wizard passes the user's current choices explicitly.
+    """
+    if codec == 'vp9' or container == 'webm':
         # VP9 CRF mode requires -b:v 0. There is no VideoToolbox VP9 encoder.
+        if sizing == 'bitrate' and target_kbps:
+            return (['-c:v', 'libvpx-vp9'] + _bitrate_args(target_kbps) +
+                    ['-deadline', 'good', '-pix_fmt', 'yuv420p'])
         return ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', str(crf),
                 '-deadline', 'good', '-pix_fmt', 'yuv420p']
+    if codec == 'hevc':
+        if use_hw:
+            args = ['-c:v', 'hevc_videotoolbox', '-pix_fmt', 'yuv420p']
+            if sizing == 'bitrate' and target_kbps:
+                args += _bitrate_args(target_kbps)
+            else:
+                args += ['-q:v', str(_videotoolbox_quality(crf))]
+            # `-allow_sw 0` makes failures honest: if no hardware session
+            # is possible, ffmpeg errors and the caller retries in software
+            # instead of silently burning CPU.
+            return args + ['-allow_sw', '0', '-prio_speed', '1']
+        args = ['-c:v', 'libx265', '-pix_fmt', 'yuv420p']
+        if sizing == 'bitrate' and target_kbps:
+            args += _bitrate_args(target_kbps)
+        else:
+            args += ['-crf', str(crf)]
+        return args + ['-preset', 'medium']
     if use_hw:
-        # `-allow_sw 0` makes failures honest: if no hardware session is
-        # possible, ffmpeg errors and the caller retries with libx264
-        # instead of silently burning CPU in software.
-        return ['-c:v', 'h264_videotoolbox', '-pix_fmt', 'yuv420p',
-                '-q:v', str(_videotoolbox_quality(crf)),
-                '-allow_sw', '0', '-prio_speed', '1']
-    return ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', str(crf), '-preset', 'medium']
+        args = ['-c:v', 'h264_videotoolbox', '-pix_fmt', 'yuv420p']
+        if sizing == 'bitrate' and target_kbps:
+            args += _bitrate_args(target_kbps)
+        else:
+            args += ['-q:v', str(_videotoolbox_quality(crf))]
+        return args + ['-allow_sw', '0', '-prio_speed', '1']
+    args = ['-c:v', 'libx264', '-pix_fmt', 'yuv420p']
+    if sizing == 'bitrate' and target_kbps:
+        args += _bitrate_args(target_kbps)
+    else:
+        args += ['-crf', str(crf)]
+    return args + ['-preset', 'medium']
 
 
-def _encoder_label(container, crf, use_hw):
-    if container == 'webm':
-        return f'VP9 CRF {crf}'
+def _encoder_label(container, crf, use_hw, codec='avc', sizing='crf', target_kbps=None):
+    if codec == 'vp9' or container == 'webm':
+        return f'VP9 {target_kbps}k' if sizing == 'bitrate' and target_kbps else f'VP9 CRF {crf}'
+    if codec == 'hevc':
+        if use_hw:
+            mode = f'{target_kbps}k' if sizing == 'bitrate' and target_kbps else f'q{_videotoolbox_quality(crf)}'
+            return f'HEVC VideoToolbox {mode}'
+        mode = f'{target_kbps}k' if sizing == 'bitrate' and target_kbps else f'CRF {crf}'
+        return f'libx265 {mode}'
     if use_hw:
-        return f'VideoToolbox q{_videotoolbox_quality(crf)}'
-    return f'libx264 CRF {crf}'
+        mode = f'{target_kbps}k' if sizing == 'bitrate' and target_kbps else f'q{_videotoolbox_quality(crf)}'
+        return f'H264 VideoToolbox {mode}'
+    mode = f'{target_kbps}k' if sizing == 'bitrate' and target_kbps else f'CRF {crf}'
+    return f'libx264 {mode}'
 
 
 def _audio_args(container, audio, audio_codec):
@@ -315,10 +378,14 @@ def _audio_args(container, audio, audio_codec):
 
 
 def _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, max_width,
-                      use_hw=False):
+                      use_hw=False, codec='avc', sizing='crf', target_kbps=None):
     cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
            '-y', '-i', filepath]
-    cmd += _video_codec_args(container, crf, use_hw=use_hw)
+    cmd += _video_codec_args(container, crf, use_hw=use_hw, codec=codec,
+                             sizing=sizing, target_kbps=target_kbps)
+    if codec == 'hevc' and container in ('mp4', 'mov'):
+        # hvc1 tagging is what Apple players expect for HEVC in MP4/MOV.
+        cmd += ['-tag:v', 'hvc1']
     if max_width and info['width'] and info['width'] > max_width:
         # -2 keeps the scaled height even, which yuv420p requires; the comma
         # inside min() must be escaped, it separates filters in filtergraph syntax.
@@ -334,8 +401,14 @@ def _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, m
 
 def compress_single_video(filepath, container, crf, audio='copy', save_style='o',
                           compression_root=None, max_width=0, dry_run=False,
-                          progress_callback=None, cancel_event=None):
+                          progress_callback=None, cancel_event=None,
+                          codec='avc', sizing='crf', target_pct=55, allow_larger=False):
     """Compress one video to a temp file first; only commit if the result is smaller.
+
+    With `allow_larger=True` a larger result is kept anyway (saved_bytes is
+    then negative): the opt-in for compatibility re-encodes such as
+    HEVC→H.264 for a TV, where the universal codec can legitimately come
+    out bigger than an efficient HEVC source.
 
     Returns (success, saved_bytes, reason) with reason in
     'ok' | 'not_smaller' | 'backup_exists' | 'output_exists' | 'collision'
@@ -345,12 +418,28 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
     `max_width` > 0 downscales wider videos to that width (0 keeps original size).
     `audio` is 'copy' (keep, re-encoded only if the container can't hold the
     codec) or 'drop'. `dry_run` changes nothing on disk.
+    `codec` is 'avc' (universal H.264), 'hevc' (smaller Mac/Apple-optimized
+    encodes; some TVs/older devices cannot play them), or 'vp9' (forces a
+    WebM container). `sizing` is 'crf' (use `crf`) or 'bitrate' (target
+    `target_pct`% of the probed source video bitrate, with a floor).
     `progress_callback(stage, percent, detail)` reports 'probing' info, live
     'encoding' percent (position/duration, speed, output size, ETA) and 'done'
     sizes. Setting `cancel_event` mid-encode aborts with reason 'cancelled'
     and the partial temp file is discarded.
     """
     container = container.lower()
+    codec = (codec or 'avc').lower()
+    sizing = (sizing or 'crf').lower()
+    if codec == 'vp9':
+        container = 'webm'
+    elif codec == 'hevc' and container == 'webm':
+        container = 'mp4'
+    if sizing not in ('crf', 'bitrate'):
+        sizing = 'crf'
+    try:
+        target_pct = max(10, min(100, int(target_pct)))
+    except (TypeError, ValueError):
+        target_pct = 55
     temp_out = None
     try:
         ffmpeg = shutil.which('ffmpeg')
@@ -377,6 +466,18 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
         if info.get('duration'):
             probe_parts.append(_fmt_clock(info['duration']))
         _notify(progress_callback, 'probing', None, ' · '.join(probe_parts))
+
+        target_kbps = None
+        if sizing == 'bitrate':
+            src_video_kbps = int((info.get('video_bitrate') or 0) / 1000)
+            if src_video_kbps <= 0 and info.get('duration') and orig_size:
+                total_kbps = int(orig_size * 8 / info['duration'] / 1000)
+                audio_kbps = int((info.get('audio_bitrate') or 0) / 1000)
+                if info.get('audio_codec') and audio_kbps <= 0:
+                    audio_kbps = 128
+                src_video_kbps = max(1, total_kbps - audio_kbps)
+            if src_video_kbps > 0:
+                target_kbps = max(250, int(src_video_kbps * target_pct / 100))
 
         ext = CONTAINER_EXTENSIONS.get(container, '.mp4')
         base_name_no_ext = os.path.splitext(filename)[0]
@@ -410,23 +511,26 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
         # Unique per process/thread so parallel workers never share a temp path.
         # The temp carries the output extension so ffmpeg infers the muxer.
         temp_out = os.path.join(parent_dir, f"{base_name_no_ext}{ext}.{os.getpid()}.{threading.get_ident()}.tmp")
-        # Hardware H.264 acceleration is opportunistic: macOS VideoToolbox
-        # when this ffmpeg offers it, otherwise (or if the hardware encode
-        # fails to start/complete) libx264. WebM always stays VP9 software.
-        use_hw = container != 'webm' and _videotoolbox_available(ffmpeg)
+        # Hardware acceleration is opportunistic: the matching macOS
+        # VideoToolbox encoder when this ffmpeg offers it, otherwise (or if
+        # the hardware encode fails to start/complete) the software encoder
+        # for the chosen codec. WebM always stays VP9 software.
+        hw_encoder = {'hevc': 'hevc_videotoolbox', 'avc': 'h264_videotoolbox'}.get(codec)
+        use_hw = bool(hw_encoder) and container != 'webm' and _videotoolbox_available(ffmpeg, hw_encoder)
         attempts = (True, False) if use_hw else (False,)
         returncode = -1
         encode_cancelled = False
         encode_oversize = False
         for attempt_index, attempt_hw in enumerate(attempts):
             cmd = _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio,
-                                    info, max_width, use_hw=attempt_hw)
+                                    info, max_width, use_hw=attempt_hw, codec=codec,
+                                    sizing=sizing, target_kbps=target_kbps)
             _notify(progress_callback, 'encoding', 0.0,
-                    f"→ {container} {_encoder_label(container, crf, attempt_hw)}"
+                    f"→ {container} {_encoder_label(container, crf, attempt_hw, codec=codec, sizing=sizing, target_kbps=target_kbps)}"
                     + (" · audio dropped" if audio == 'drop' else ""))
             returncode, encode_cancelled, encode_oversize = _run_ffmpeg(
                 cmd, info.get('duration'), progress_callback, cancel_event,
-                size_limit=orig_size)
+                size_limit=None if allow_larger else orig_size)
             if encode_cancelled or (cancel_event is not None and cancel_event.is_set()):
                 return False, 0, 'cancelled'
             if encode_oversize:
@@ -445,9 +549,12 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
             return False, 0, 'error'
 
         temp_size = os.path.getsize(temp_out)
-        if temp_size >= orig_size:
+        if temp_size >= orig_size and not allow_larger:
             return False, 0, 'not_smaller'
-        _notify(progress_callback, 'done', 100.0, f"{_fmt_bytes(orig_size)} → {_fmt_bytes(temp_size)}")
+        done_detail = f"{_fmt_bytes(orig_size)} → {_fmt_bytes(temp_size)}"
+        if temp_size >= orig_size:
+            done_detail += " · ⚠️ larger than input"
+        _notify(progress_callback, 'done', 100.0, done_detail)
 
         if dry_run:
             # Preview only: temp is removed by the finally block, nothing committed.
@@ -488,12 +595,18 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
 
 def compress_task(task):
     """Unpack a plain tuple for worker pools:
-    (filepath, container, crf, audio, save_style, compression_root, max_width, dry_run).
-    Top-level so it stays picklable if a process pool is ever used.
+    (filepath, container, crf, audio, save_style, compression_root, max_width,
+    dry_run[, codec, sizing, target_pct[, allow_larger]]).
+    The trailing items are optional for backward compatibility with older
+    8-tuples. Top-level so it stays picklable if a process pool is ever used.
     """
-    filepath, container, crf, audio, save_style, compression_root, max_width, dry_run = task
+    task = tuple(task) + ('avc', 'crf', 55, False)
+    (filepath, container, crf, audio, save_style, compression_root, max_width,
+     dry_run, codec, sizing, target_pct, allow_larger) = task[:12]
     return compress_single_video(
         filepath, container, crf, audio=audio,
         save_style=save_style, compression_root=compression_root,
         max_width=max_width, dry_run=dry_run,
+        codec=codec, sizing=sizing, target_pct=target_pct,
+        allow_larger=allow_larger,
     )
