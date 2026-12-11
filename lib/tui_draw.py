@@ -533,7 +533,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
                 ("T / U", "Top files / Duplicates"),
                 ("W / X", "Clean Cache / Export CSV"),
                 ("C / M", "Copy / Move items"),
-                ("I", "Compress images"),
+                ("I", "Compress media (images/videos)"),
                 ("S", "Cycle sort (Size/Name/Date)"),
                 ("d / D", "Delete / Permanent Del"),
                 ("V", "Cycle Color Themes"),

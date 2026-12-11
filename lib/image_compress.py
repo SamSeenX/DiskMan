@@ -14,7 +14,8 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff'}
 # descend into them during a recursive scan, or a re-run would recompress
 # its own backups/outputs. Only applies to subdirectories: pointing the
 # tool directly at such a folder still scans that folder itself.
-EXCLUDED_DIR_NAMES = {'originals', 'jpeg', 'webp'}
+# (jpeg/webp = image c-mode outputs, mp4/webm/mkv = video c-mode outputs.)
+EXCLUDED_DIR_NAMES = {'originals', 'jpeg', 'webp', 'mp4', 'webm', 'mkv'}
 
 SCANNING_MESSAGES = [
     (0, "Starting up... 🚀"),
