@@ -190,7 +190,8 @@ def show_modal_list(stdscr, title, options, draw_bg_fn):
                 selected += 1
 
 
-def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, status_msg=None):
+def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, status_msg=None,
+                status_segments=None):
     stdscr.erase()
     height, width = stdscr.getmaxyx()
 
@@ -552,7 +553,34 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
         safe_addstr(6, right_pane_x, "Empty folder", curses.color_pair(2) | curses.A_DIM)
 
     # Render dynamic CLI Status Alerts and actions hint footer rows (drawn at row height-3 and height-2)
-    if status_msg:
+    if status_segments:
+        # Segmented status: [(text, attr), ...] drawn left-to-right so one
+        # line can carry several colours (action, bar, percent, detail, hint).
+        max_w = max(0, width - 4)
+        used = 0
+        try:
+            stdscr.move(height - 3, 2)
+        except curses.error:
+            pass
+        for segment in status_segments:
+            if used >= max_w:
+                break
+            if isinstance(segment, str):
+                text, attr = segment, curses.color_pair(4) | curses.A_BOLD
+            else:
+                try:
+                    text, attr = segment
+                except Exception:
+                    continue
+            chunk = str(text)[:max_w - used]
+            if not chunk:
+                continue
+            try:
+                stdscr.addstr(chunk, attr)
+            except curses.error:
+                safe_addstr(height - 3, 2 + used, chunk, attr)
+            used += len(chunk)
+    elif status_msg:
         safe_addstr(height - 3, 2, status_msg[:width-4], curses.color_pair(4) | curses.A_BOLD)
     else:
         status_text = "Press '?' or 'H' to show help manual overlay"

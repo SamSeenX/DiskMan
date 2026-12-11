@@ -741,11 +741,15 @@ def curses_main(stdscr):
             pos_by_path = {path: idx + 1 for idx, (kind, path) in enumerate(target_files)}
             is_parallel = workers > 1 and total_media > 1
 
-            def _progress_bar(percent, width=18):
+            def _progress_bar_parts(percent, width=18):
                 if percent is None:
-                    return '[' + '░' * width + ']'
+                    return '', '░' * width
                 filled = max(0, min(width, int(round(width * percent / 100))))
-                return '[' + '█' * filled + '░' * (width - filled) + ']'
+                return '█' * filled, '░' * (width - filled)
+
+            def _progress_bar(percent, width=18):
+                filled, empty = _progress_bar_parts(percent, width=width)
+                return '[' + filled + empty + ']'
 
             def _execute_pass(run_dry):
                 """Run one compression pass (dry or real); returns its stats dict."""
@@ -780,6 +784,46 @@ def curses_main(stdscr):
                     else:
                         pass_reasons[reason] = pass_reasons.get(reason, 0) + 1
 
+                def _detail_attr(part):
+                    if part.startswith('ETA ') or part.startswith('→'):
+                        return curses.color_pair(4) | curses.A_BOLD
+                    speed = part[:-1] if part.endswith('x') else ''
+                    if speed.replace('.', '', 1).isdigit():
+                        return curses.color_pair(3) | curses.A_BOLD
+                    if '→' in part:
+                        return curses.color_pair(3) | curses.A_BOLD
+                    if part.startswith('out '):
+                        return curses.color_pair(1)
+                    return curses.color_pair(2)
+
+                def _progress_segments(label, percent=None, detail='', show_hint=True):
+                    """Build the one-line progress status as coloured segments."""
+                    action_attr = curses.color_pair(4 if run_dry else 3) | curses.A_BOLD
+                    dim_attr = curses.color_pair(6) | curses.A_DIM
+                    segments = [("⚙️ ", action_attr)]
+                    if label.startswith(action):
+                        segments.append((action, action_attr))
+                        segments.append((label[len(action):], curses.color_pair(1) | curses.A_BOLD))
+                    elif label:
+                        segments.append((label, curses.color_pair(1) | curses.A_BOLD))
+                    if percent is not None:
+                        filled, empty = _progress_bar_parts(percent)
+                        segments += [
+                            (" [", dim_attr),
+                            (filled, curses.color_pair(3) | curses.A_BOLD),
+                            (empty, dim_attr),
+                            ("] ", dim_attr),
+                            (f"{percent:.0f}%", curses.color_pair(4) | curses.A_BOLD),
+                        ]
+                    if detail:
+                        for part in detail.split(' · '):
+                            segments.append((" · ", dim_attr))
+                            segments.append((part, _detail_attr(part)))
+                    if show_hint:
+                        segments += [(" · ", dim_attr),
+                                     ("ESC to cancel.", curses.color_pair(5) | curses.A_BOLD)]
+                    return segments
+
                 def _draw_progress(force=False):
                     now = time.monotonic()
                     with progress_lock:
@@ -793,16 +837,12 @@ def curses_main(stdscr):
                         progress_state['last_draw'] = now
                         progress_state['last_pct'] = pct_key
                     if not label:
+                        fallback_label = f"{action} media {counters['processed']}/{total_media}..."
                         draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
-                                    f"⚙️ {action} media {counters['processed']}/{total_media}... ESC to cancel.")
+                                    None, status_segments=_progress_segments(fallback_label))
                         return
-                    msg = f"⚙️ {label}"
-                    if percent is not None:
-                        msg += f" {_progress_bar(percent)} {percent:.0f}%"
-                    if detail:
-                        msg += f" · {detail}"
-                    msg += " · ESC to cancel."
-                    draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, msg)
+                    draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                None, status_segments=_progress_segments(label, percent, detail))
 
                 def _make_cb(kind, filepath):
                     base = os.path.basename(filepath)
@@ -841,7 +881,8 @@ def curses_main(stdscr):
                 try:
                     if is_parallel:
                         draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
-                                    f"⚙️ {action} media in parallel ({workers} workers)... ESC to cancel.")
+                                    None, status_segments=_progress_segments(
+                                        f"{action} media in parallel ({workers} workers)..."))
                         executor = ThreadPoolExecutor(max_workers=workers)
                         futures = {executor.submit(_run_media, item): item[1] for item in target_files}
                         recorded = set()
@@ -876,8 +917,9 @@ def curses_main(stdscr):
                                 pass_cancelled = True
                                 break
                             # Live status indicator
-                            progress_msg = f"⚙️ {action} {kind} {idx+1}/{total_media}... ({os.path.basename(filepath)})"
-                            draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, progress_msg)
+                            progress_label = f"{action} {kind} {idx+1}/{total_media}... ({os.path.basename(filepath)})"
+                            draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                        None, status_segments=_progress_segments(progress_label))
                             result = _run_media((kind, filepath))
                             _record_result(result)
                             if result[2] == 'cancelled' or cancel_event.is_set():

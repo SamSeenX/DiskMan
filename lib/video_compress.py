@@ -2,6 +2,7 @@ import os
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -16,6 +17,8 @@ VIDEO_EXTENSIONS = {
 }
 
 CONTAINER_EXTENSIONS = {'mp4': '.mp4', 'mov': '.mov', 'mkv': '.mkv', 'webm': '.webm'}
+
+_VIDEOTOOLBOX_CACHE = {}
 
 
 def is_video_file(path):
@@ -214,12 +217,64 @@ def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None):
         return -1, cancelled
 
 
-def _video_codec_args(container, crf):
+def _videotoolbox_available(ffmpeg):
+    """True when this ffmpeg build lists the macOS VideoToolbox H.264 encoder.
+
+    The result is cached per ffmpeg path: a batch may compress many files,
+    and asking `ffmpeg -encoders` once is enough. Listing the encoder does
+    not guarantee a hardware session for every odd input, so callers still
+    fall back to libx264 if a hardware encode fails to start/complete.
+    """
+    if sys.platform != 'darwin':
+        return False
+    if ffmpeg in _VIDEOTOOLBOX_CACHE:
+        return _VIDEOTOOLBOX_CACHE[ffmpeg]
+    available = False
+    try:
+        result = subprocess.run(
+            [ffmpeg, '-hide_banner', '-encoders'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+        available = 'h264_videotoolbox' in result.stdout
+    except Exception:
+        available = False
+    _VIDEOTOOLBOX_CACHE[ffmpeg] = available
+    return available
+
+
+def _videotoolbox_quality(crf):
+    """Map an x264-style CRF (0-51) to VideoToolbox `-q:v` quality (5-98).
+
+    VideoToolbox has no CRF knob. This mapping was calibrated against
+    libx264 on a noisy 640x360 fixture: CRF 23 lands near q62, a little
+    above the size-equivalent point (q58) so hardware output keeps roughly
+    the quality the user asked for while running several times faster.
+    """
+    crf = max(0, min(51, int(crf)))
+    return max(5, min(98, round(108 - 2 * crf)))
+
+
+def _video_codec_args(container, crf, use_hw=False):
     if container == 'webm':
-        # VP9 CRF mode requires -b:v 0.
+        # VP9 CRF mode requires -b:v 0. There is no VideoToolbox VP9 encoder.
         return ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', str(crf),
                 '-deadline', 'good', '-pix_fmt', 'yuv420p']
+    if use_hw:
+        # `-allow_sw 0` makes failures honest: if no hardware session is
+        # possible, ffmpeg errors and the caller retries with libx264
+        # instead of silently burning CPU in software.
+        return ['-c:v', 'h264_videotoolbox', '-pix_fmt', 'yuv420p',
+                '-q:v', str(_videotoolbox_quality(crf)),
+                '-allow_sw', '0', '-prio_speed', '1']
     return ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', str(crf), '-preset', 'medium']
+
+
+def _encoder_label(container, crf, use_hw):
+    if container == 'webm':
+        return f'VP9 CRF {crf}'
+    if use_hw:
+        return f'VideoToolbox q{_videotoolbox_quality(crf)}'
+    return f'libx264 CRF {crf}'
 
 
 def _audio_args(container, audio, audio_codec):
@@ -239,10 +294,11 @@ def _audio_args(container, audio, audio_codec):
     return ['-c:a', 'aac', '-b:a', '160k']
 
 
-def _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, max_width):
+def _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, max_width,
+                      use_hw=False):
     cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
            '-y', '-i', filepath]
-    cmd += _video_codec_args(container, crf)
+    cmd += _video_codec_args(container, crf, use_hw=use_hw)
     if max_width and info['width'] and info['width'] > max_width:
         # -2 keeps the scaled height even, which yuv420p requires; the comma
         # inside min() must be escaped, it separates filters in filtergraph syntax.
@@ -334,13 +390,27 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
         # Unique per process/thread so parallel workers never share a temp path.
         # The temp carries the output extension so ffmpeg infers the muxer.
         temp_out = os.path.join(parent_dir, f"{base_name_no_ext}{ext}.{os.getpid()}.{threading.get_ident()}.tmp")
-        cmd = _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, max_width)
-        _notify(progress_callback, 'encoding', 0.0,
-                f"→ {container} CRF {crf}" + (" · audio dropped" if audio == 'drop' else ""))
-        returncode, encode_cancelled = _run_ffmpeg(cmd, info.get('duration'),
-                                                  progress_callback, cancel_event)
-        if encode_cancelled or (cancel_event is not None and cancel_event.is_set()):
-            return False, 0, 'cancelled'
+        # Hardware H.264 acceleration is opportunistic: macOS VideoToolbox
+        # when this ffmpeg offers it, otherwise (or if the hardware encode
+        # fails to start/complete) libx264. WebM always stays VP9 software.
+        use_hw = container != 'webm' and _videotoolbox_available(ffmpeg)
+        attempts = (True, False) if use_hw else (False,)
+        returncode = -1
+        encode_cancelled = False
+        for attempt_hw in attempts:
+            cmd = _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio,
+                                    info, max_width, use_hw=attempt_hw)
+            _notify(progress_callback, 'encoding', 0.0,
+                    f"→ {container} {_encoder_label(container, crf, attempt_hw)}"
+                    + (" · audio dropped" if audio == 'drop' else ""))
+            returncode, encode_cancelled = _run_ffmpeg(cmd, info.get('duration'),
+                                                       progress_callback, cancel_event)
+            if encode_cancelled or (cancel_event is not None and cancel_event.is_set()):
+                return False, 0, 'cancelled'
+            if returncode == 0 and os.path.exists(temp_out):
+                break
+            # A failed hardware attempt falls through to the software retry;
+            # ffmpeg's -y overwrites any partial temp on the next attempt.
         if returncode != 0 or not os.path.exists(temp_out):
             return False, 0, 'error'
 
