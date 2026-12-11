@@ -797,32 +797,34 @@ def curses_main(stdscr):
                     return curses.color_pair(2)
 
                 def _progress_segments(label, percent=None, detail='', show_hint=True):
-                    """Build the one-line progress status as coloured segments."""
+                    """Build the progress status as 3 coloured rows:
+                    row 1 action + file (+ ESC hint), row 2 bar + percent,
+                    row 3 detail fields. Always 3 rows so the footer layout
+                    stays stable while the pass runs."""
                     action_attr = curses.color_pair(4 if run_dry else 3) | curses.A_BOLD
                     dim_attr = curses.color_pair(6) | curses.A_DIM
-                    segments = [("⚙️ ", action_attr)]
+                    row1 = [("⚙️ ", action_attr)]
                     if label.startswith(action):
-                        segments.append((action, action_attr))
-                        segments.append((label[len(action):], curses.color_pair(1) | curses.A_BOLD))
+                        row1.append((action, action_attr))
+                        row1.append((label[len(action):], curses.color_pair(1) | curses.A_BOLD))
                     elif label:
-                        segments.append((label, curses.color_pair(1) | curses.A_BOLD))
-                    if percent is not None:
-                        filled, empty = _progress_bar_parts(percent)
-                        segments += [
-                            (" [", dim_attr),
+                        row1.append((label, curses.color_pair(1) | curses.A_BOLD))
+                    if show_hint:
+                        row1 += [(" · ", dim_attr),
+                                 ("ESC to cancel.", curses.color_pair(5) | curses.A_BOLD)]
+                    filled, empty = _progress_bar_parts(percent, width=32)
+                    row2 = [(" [", dim_attr),
                             (filled, curses.color_pair(3) | curses.A_BOLD),
                             (empty, dim_attr),
-                            ("] ", dim_attr),
-                            (f"{percent:.0f}%", curses.color_pair(4) | curses.A_BOLD),
-                        ]
+                            ("] ", dim_attr)]
+                    if percent is not None:
+                        row2.append((f"{percent:.0f}%", curses.color_pair(4) | curses.A_BOLD))
+                    row3 = []
                     if detail:
                         for part in detail.split(' · '):
-                            segments.append((" · ", dim_attr))
-                            segments.append((part, _detail_attr(part)))
-                    if show_hint:
-                        segments += [(" · ", dim_attr),
-                                     ("ESC to cancel.", curses.color_pair(5) | curses.A_BOLD)]
-                    return segments
+                            row3.append((" · ", dim_attr))
+                            row3.append((part, _detail_attr(part)))
+                    return [row1, row2, row3]
 
                 def _draw_progress(force=False):
                     now = time.monotonic()
@@ -922,13 +924,33 @@ def curses_main(stdscr):
                                         None, status_segments=_progress_segments(progress_label))
                             result = _run_media((kind, filepath))
                             _record_result(result)
-                            if result[2] == 'cancelled' or cancel_event.is_set():
+                            if result[2] == 'cancelled':
+                                pass_cancelled = True
+                                break
+                            if cancel_event.is_set() and idx + 1 < total_media:
+                                # ESC landed during this file but it still
+                                # finished; only count the pass cancelled if
+                                # files remain unprocessed. On the last file
+                                # the pass completed and must not suppress
+                                # the dry-run -> real-run prompt.
                                 pass_cancelled = True
                                 break
                 finally:
                     stdscr.timeout(100)
                     if hasattr(curses, 'set_escdelay'):
                         curses.set_escdelay(1000)
+                if counters['processed'] >= total_media:
+                    # Every file was processed; a late ESC (e.g. in the final
+                    # progress callback) must not retroactively cancel the
+                    # pass or suppress the dry-run -> real-run prompt.
+                    pass_cancelled = False
+                try:
+                    # Restore the single-line footer layout so following
+                    # prompts (which assume it) leave no stray rows behind.
+                    draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                f"⚙️ {action} media {counters['processed']}/{total_media}...")
+                except Exception:
+                    pass
                 return {
                     'cancelled': pass_cancelled,
                     'compressed': counters['compressed'],
@@ -941,7 +963,14 @@ def curses_main(stdscr):
 
             # A finished dry run shows its results, then offers to compress
             # for real with the same choices.
-            if dry_run and not stats['cancelled'] and stats['compressed'] > 0:
+            if dry_run and not stats['cancelled'] and stats['compressed'] > 0 \
+                    and stats['processed'] >= total_media:
+                # Discard keys queued while the pass was finishing (e.g.
+                # Enter/'y' pressed at 100% during the backup-copy commit,
+                # when nothing polls input). Without this the prompt would
+                # consume a stale key instantly and appear to vanish.
+                if hasattr(curses, 'flushinp'):
+                    curses.flushinp()
                 proceed_msg = (f"🧪 Would compress {stats['compressed']}/{total_media} media, "
                                f"save ~{humanize.naturalsize(stats['saved'])}. Real run now? ([y]es/[n]o)")
                 if _ask_validated(stdscr, proceed_msg, 'n', _parse_yes_no):

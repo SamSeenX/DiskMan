@@ -205,6 +205,18 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
     # Border attribute (Dimmed Border color pair)
     border_attr = curses.color_pair(6) | curses.A_DIM
 
+    # Footer status rows: flat segments = 1 row (legacy layout, divider at
+    # height-4); a list of rows renders multiline, with the divider rising
+    # one row per extra status row (status rows end at height-3).
+    if status_segments and isinstance(status_segments[0], list):
+        status_rows = status_segments
+    elif status_segments:
+        status_rows = [status_segments]
+    else:
+        status_rows = None
+    n_status_rows = len(status_rows) if status_rows else 1
+    divider_y = height - 3 - n_status_rows
+
     # Calculate total size of directory contents
     total_size = sum(item[1] for item in items if item[1] > 0)
 
@@ -223,7 +235,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
     # Row 5 becomes a full-width divider separator, giving padding space below the column headers
     safe_addstr(3, 0, '├' + '─' * (split_col - 1) + '┬' + '─' * (width - split_col - 2) + '┤', border_attr)
     safe_addstr(5, 0, '├' + '─' * (split_col - 1) + '┼' + '─' * (width - split_col - 2) + '┤', border_attr)
-    safe_addstr(height - 4, 0, '├' + '─' * (split_col - 1) + '┴' + '─' * (width - split_col - 2) + '┤', border_attr)
+    safe_addstr(divider_y, 0, '├' + '─' * (split_col - 1) + '┴' + '─' * (width - split_col - 2) + '┤', border_attr)
     safe_addstr(height - 1, 0, '└' + '─' * (width - 2) + '┘', border_attr)
 
     # Draw vertical border columns
@@ -232,15 +244,14 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
     safe_addstr(2, 0, '│', border_attr)
     safe_addstr(2, width - 1, '│', border_attr)
 
-    for y in range(4, height - 4):
+    for y in range(4, divider_y):
         safe_addstr(y, 0, '│', border_attr)
         safe_addstr(y, split_col, '│', border_attr)
         safe_addstr(y, width - 1, '│', border_attr)
 
-    safe_addstr(height - 3, 0, '│', border_attr)
-    safe_addstr(height - 3, width - 1, '│', border_attr)
-    safe_addstr(height - 2, 0, '│', border_attr)
-    safe_addstr(height - 2, width - 1, '│', border_attr)
+    for y in range(divider_y + 1, height - 1):
+        safe_addstr(y, 0, '│', border_attr)
+        safe_addstr(y, width - 1, '│', border_attr)
 
     # Top Header Box
     stdscr.attron(curses.A_BOLD)
@@ -298,7 +309,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
 
     # Draw Left Pane: directory items scrolling table list
     total_items = len(items)
-    max_visible_rows = height - 10 # Rows 6 to height-5
+    max_visible_rows = divider_y - 6 # Rows 6 to divider_y-1
     
     # Adjust scroll offset dynamically based on selected index
     if selected_idx < scroll_offset:
@@ -397,7 +408,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
         # Render stats metadata (Starts at row 6 now)
         current_y = 6
         for label, val, val_color in lines:
-            if current_y >= height - 4:
+            if current_y >= divider_y:
                 break
             safe_addstr(current_y, right_pane_x, f"{label}:", curses.color_pair(4) | curses.A_BOLD)
             
@@ -447,7 +458,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
             subfolders.sort(key=lambda x: (x[1] >= 0, x[1]), reverse=True)
 
         if is_dir and subfolders:
-            if current_y + 4 < height - 4:
+            if current_y + 4 < divider_y:
                 # Draw divider line
                 line = '├' + '─' * (width - split_col - 2) + '┤'
                 safe_addstr(current_y, split_col, line, border_attr)
@@ -462,7 +473,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
                 
                 # Show up to 10 subfolders
                 for sf_name, sf_sz in subfolders[:10]:
-                    if current_y >= height - 4:
+                    if current_y >= divider_y:
                         break
                     
                     sz_str = humanize.naturalsize(sf_sz) if sf_sz >= 0 else "Calculating..."
@@ -484,7 +495,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
         if not is_dir:
             file_metadata = get_file_metadata(full_path)
             if file_metadata:
-                if current_y + 4 < height - 4:
+                if current_y + 4 < divider_y:
                     # Draw divider line
                     line = '├' + '─' * (width - split_col - 2) + '┤'
                     safe_addstr(current_y, split_col, line, border_attr)
@@ -499,7 +510,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
                     
                     # Render metadata key-values
                     for meta_key, meta_val in file_metadata.items():
-                        if current_y >= height - 4:
+                        if current_y >= divider_y:
                             break
                         safe_addstr(current_y, right_pane_x, f"{meta_key}:", curses.color_pair(4) | curses.A_BOLD)
                         
@@ -514,7 +525,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
 
         # Draw Divider Line and Help Card below metadata
         help_y = current_y + 1
-        if help_y + 8 < height - 4:
+        if help_y + 8 < divider_y:
             # Draw panel crossing horizontal line connecting vertical dividers (aligned on row)
             line = '├' + '─' * (width - split_col - 2) + '┤'
             safe_addstr(help_y, split_col, line, border_attr)
@@ -543,7 +554,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
             
             for idx, (key, desc) in enumerate(shortcuts):
                 row_y = help_y + 3 + idx
-                if row_y >= height - 4:
+                if row_y >= divider_y:
                     break
                 # Align shortcut key columns inside card
                 safe_addstr(row_y, right_pane_x, f"{key:<6}", curses.color_pair(4) | curses.A_BOLD)
@@ -552,34 +563,38 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
         # Fallback empty folder notice inside pane
         safe_addstr(6, right_pane_x, "Empty folder", curses.color_pair(2) | curses.A_DIM)
 
-    # Render dynamic CLI Status Alerts and actions hint footer rows (drawn at row height-3 and height-2)
-    if status_segments:
-        # Segmented status: [(text, attr), ...] drawn left-to-right so one
-        # line can carry several colours (action, bar, percent, detail, hint).
+    # Render dynamic CLI Status Alerts and actions hint footer rows (status
+    # rows sit just above the height-2 shortcut row; divider_y marks their top)
+    if status_rows:
+        # Segmented status: flat [(text, attr), ...] = one row, or a list of
+        # such rows for multiline. Each row is drawn left-to-right so it can
+        # carry several colours (action, bar, percent, detail, hint).
         max_w = max(0, width - 4)
-        used = 0
-        try:
-            stdscr.move(height - 3, 2)
-        except curses.error:
-            pass
-        for segment in status_segments:
-            if used >= max_w:
-                break
-            if isinstance(segment, str):
-                text, attr = segment, curses.color_pair(4) | curses.A_BOLD
-            else:
-                try:
-                    text, attr = segment
-                except Exception:
-                    continue
-            chunk = str(text)[:max_w - used]
-            if not chunk:
-                continue
+        for row_idx, row_segments in enumerate(status_rows):
+            row_y = divider_y + 1 + row_idx
+            used = 0
             try:
-                stdscr.addstr(chunk, attr)
+                stdscr.move(row_y, 2)
             except curses.error:
-                safe_addstr(height - 3, 2 + used, chunk, attr)
-            used += len(chunk)
+                pass
+            for segment in row_segments:
+                if used >= max_w:
+                    break
+                if isinstance(segment, str):
+                    text, attr = segment, curses.color_pair(4) | curses.A_BOLD
+                else:
+                    try:
+                        text, attr = segment
+                    except Exception:
+                        continue
+                chunk = str(text)[:max_w - used]
+                if not chunk:
+                    continue
+                try:
+                    stdscr.addstr(chunk, attr)
+                except curses.error:
+                    safe_addstr(row_y, 2 + used, chunk, attr)
+                used += len(chunk)
     elif status_msg:
         safe_addstr(height - 3, 2, status_msg[:width-4], curses.color_pair(4) | curses.A_BOLD)
     else:
