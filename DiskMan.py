@@ -6,7 +6,9 @@ import os
 import sys
 import curses
 import time
+import json
 import humanize
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Import extracted modules
 from lib.theme import THEMES, apply_theme, load_theme_cache, save_theme_cache
@@ -16,7 +18,8 @@ from lib.image_compress import (
     gather_images,
     get_creation_time,
     check_and_install_pillow,
-    compress_single_image
+    compress_single_image,
+    compress_task
 )
 from lib.tui_draw import (
     draw_screen,
@@ -36,6 +39,132 @@ from lib.file_operations import (
 )
 from lib.bookmarks import add_bookmark, list_bookmarks
 from lib.system_cache import scan_cache_folders, clear_folder
+
+
+def _parse_yes_no(value):
+    """Parse a yes/no answer. Returns (ok, result, error)."""
+    if value in ('y', 'yes'):
+        return True, True, ""
+    if value in ('n', 'no'):
+        return True, False, ""
+    return False, None, "enter y or n"
+
+
+def _parse_quality(value):
+    """Parse a 1-100 quality value. Returns (ok, result, error)."""
+    try:
+        quality = int(value)
+    except ValueError:
+        return False, None, "enter a whole number 1-100"
+    if 1 <= quality <= 100:
+        return True, quality, ""
+    return False, None, "quality must be between 1 and 100"
+
+
+def _make_int_parser(low, high):
+    """Parse a whole-number answer within [low, high]. Returns (ok, result, error)."""
+    def parse(value):
+        try:
+            number = int(value)
+        except ValueError:
+            return False, None, f"enter a whole number {low}-{high}"
+        if low <= number <= high:
+            return True, number, ""
+        return False, None, f"enter a whole number {low}-{high}"
+    return parse
+
+
+_parse_max_width = _make_int_parser(0, 100000)
+_parse_workers = _make_int_parser(1, 32)
+
+
+def _ask_validated(stdscr, prompt, default_val, parse):
+    """Ask until input is valid, re-asking with an invalid-input notice; ESC (None) cancels.
+
+    `parse` takes the lowercased/stripped input and returns (ok, result, error).
+    Returns the parsed result, or None if the user cancels. Empty input never
+    reaches `parse`: get_string_input substitutes `default_val` for it.
+    """
+    notice = ""
+    while True:
+        raw = get_string_input(stdscr, notice + prompt, default_val=default_val)
+        if raw is None:
+            return None
+        ok, result, error = parse(raw.strip().lower())
+        if ok:
+            return result
+        notice = f"⚠️ '{raw.strip()[:20]}' is invalid ({error}). Try again: "
+
+
+def _ask_choice(stdscr, prompt, default_val, mapping, expected):
+    """Ask until input is one of `mapping` keys; returns the mapped value or None on cancel."""
+    def parse(value):
+        if value in mapping:
+            return True, mapping[value], ""
+        return False, None, expected
+    return _ask_validated(stdscr, prompt, default_val, parse)
+
+
+# Remembered compression-wizard choices, persisted like the theme cache
+# (~/.diskman/) so the wizard defaults to what the user last picked.
+COMPRESSION_DEFAULTS_FILE = os.path.join(os.path.expanduser("~/.diskman"), "compression_defaults.json")
+
+_COMPRESSION_BUILTIN_DEFAULTS = {
+    'scope': 'f', 'confirm': 'y', 'recursive': 'y', 'format': 'j',
+    'quality': 69, 'save_style': 'o', 'backup_loc': 'r',
+    'max_width': 0, 'dry_run': 'n', 'workers': 1, 'remember': 'y',
+}
+_COMPRESSION_CHOICE_VALUES = {
+    'scope': {'s', 'f'}, 'confirm': {'y', 'n'}, 'recursive': {'y', 'n'},
+    'format': {'j', 'w'}, 'save_style': {'o', 'c'}, 'backup_loc': {'r', 'e'},
+    'dry_run': {'y', 'n'}, 'remember': {'y', 'n'},
+}
+_COMPRESSION_INT_RANGES = {
+    'quality': (1, 100), 'max_width': (0, 100000), 'workers': (1, 32),
+}
+
+
+def _validated_compression_defaults(raw):
+    """Merge `raw` over built-in defaults, keeping only known, in-range values."""
+    defaults = dict(_COMPRESSION_BUILTIN_DEFAULTS)
+    if not isinstance(raw, dict):
+        return defaults
+    for key, allowed in _COMPRESSION_CHOICE_VALUES.items():
+        if raw.get(key) in allowed:
+            defaults[key] = raw[key]
+    for key, (low, high) in _COMPRESSION_INT_RANGES.items():
+        value = raw.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+            defaults[key] = value
+    return defaults
+
+
+def load_compression_defaults(path=COMPRESSION_DEFAULTS_FILE):
+    """Load remembered wizard choices from ~/.diskman/compression_defaults.json (built-ins if absent/invalid)."""
+    try:
+        with open(path, "r") as f:
+            return _validated_compression_defaults(json.load(f))
+    except Exception:
+        return dict(_COMPRESSION_BUILTIN_DEFAULTS)
+
+
+def save_compression_defaults(choices, path=COMPRESSION_DEFAULTS_FILE):
+    """Persist wizard choices to ~/.diskman/compression_defaults.json; IO errors are swallowed like the theme cache."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(_validated_compression_defaults(choices), f)
+    except Exception:
+        pass
+
+
+def clear_compression_defaults(path=COMPRESSION_DEFAULTS_FILE):
+    """Forget remembered wizard choices (next run falls back to built-in defaults)."""
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
 
 
 def curses_main(stdscr):
@@ -369,42 +498,47 @@ def curses_main(stdscr):
                 
             from PIL import Image
 
-            # Default selections wizard
-            scope_input = get_string_input(stdscr, "Compress: [s]elected file, or [f]older?", default_val="f")
-            if scope_input is None:
+            # Default selections wizard (invalid answers re-ask; ESC cancels).
+            # Prompt defaults come from remembered choices (~/.diskman), built-ins if none saved.
+            saved_defaults = load_compression_defaults()
+            # 1. Scope
+            scope = _ask_choice(stdscr, "Compress: [s]elected file, or [f]older?", saved_defaults['scope'],
+                                  {'s': 's', 'f': 'f'}, "enter s or f")
+            if scope is None:
                 status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
-            
-            scope = scope_input.lower()
-            if scope not in ['s', 'f']:
-                status_msg = "⚠️ Aborted: Invalid scope selection."
                 status_msg_time = time.time()
                 continue
                 
             target_files = []
             target_root = None
             recursive = False
+            # Track answers for "remember choices" (prompt 11); prompts that a
+            # branch never asks keep their loaded default.
+            confirm_choice = saved_defaults['confirm']
+            recursive_choice = saved_defaults['recursive']
+            backup_loc_choice = saved_defaults['backup_loc']
             
             if scope == 's':
                 if len(items) > 0:
                     name, _, is_dir, _, _ = items[selected_idx]
                     path = os.path.realpath(os.path.join(current_dir, name))
                     if is_dir:
-                        confirm_dir = get_string_input(stdscr, f"Compress images inside folder '{name}'? ([y]es/[n]o)", default_val="y")
-                        if confirm_dir is None:
+                        # 2. Confirm folder
+                        confirm_dir = _ask_validated(stdscr, f"Compress images inside folder '{name}'? ([y]es/[n]o)", saved_defaults['confirm'], _parse_yes_no)
+                        if confirm_dir is None or not confirm_dir:
                             status_msg = "ℹ️ Compression canceled."
                             status_msg_time = time.time()
                             continue
-                        if confirm_dir.lower() in ['y', 'yes']:
-                            rec_input = get_string_input(stdscr, "Compress recursively? ([y]es/[n]o)", default_val="n")
-                            if rec_input is None:
-                                status_msg = "ℹ️ Compression canceled."
-                                status_msg_time = time.time()
-                                continue
-                            recursive = rec_input.lower() in ['y', 'yes']
-                            target_root = path
-                            target_files = gather_images(path, recursive=recursive)
+                        confirm_choice = 'y' if confirm_dir else 'n'
+                        # 3. Recursive
+                        recursive = _ask_validated(stdscr, "Compress recursively? ([y]es/[n]o)", saved_defaults['recursive'], _parse_yes_no)
+                        if recursive is None:
+                            status_msg = "ℹ️ Compression canceled."
+                            status_msg_time = time.time()
+                            continue
+                        recursive_choice = 'y' if recursive else 'n'
+                        target_root = path
+                        target_files = gather_images(path, recursive=recursive)
                     else:
                         if is_image_file(path):
                             target_files = [path]
@@ -414,12 +548,13 @@ def curses_main(stdscr):
                             status_msg_time = time.time()
                             continue
             else:
-                rec_input = get_string_input(stdscr, "Compress recursively? ([y]es/[n]o)", default_val="n")
-                if rec_input is None:
+                # 3. Recursive
+                recursive = _ask_validated(stdscr, "Compress recursively? ([y]es/[n]o)", saved_defaults['recursive'], _parse_yes_no)
+                if recursive is None:
                     status_msg = "ℹ️ Compression canceled."
                     status_msg_time = time.time()
                     continue
-                recursive = rec_input.lower() in ['y', 'yes']
+                recursive_choice = 'y' if recursive else 'n'
                 target_root = current_dir
                 target_files = gather_images(current_dir, recursive=recursive)
                 
@@ -428,87 +563,194 @@ def curses_main(stdscr):
                 status_msg_time = time.time()
                 continue
                 
-            out_format_input = get_string_input(stdscr, "Output format ([w]ebp/[j]peg)", default_val="j")
-            if out_format_input is None:
+            # 4. Output format
+            out_format = _ask_choice(stdscr, "Output format ([w]ebp/[j]peg)", saved_defaults['format'],
+                                     {'w': 'webp', 'webp': 'webp', 'j': 'jpeg', 'jpeg': 'jpeg'},
+                                     "enter w or j")
+            if out_format is None:
                 status_msg = "ℹ️ Compression canceled."
                 status_msg_time = time.time()
                 continue
-            
-            out_format_raw = out_format_input.lower()
-            if out_format_raw in ['w', 'webp']:
-                out_format = 'webp'
-            elif out_format_raw in ['j', 'jpeg']:
-                out_format = 'jpeg'
-            else:
-                status_msg = "⚠️ Aborted: Unsupported output format."
-                status_msg_time = time.time()
-                continue
-                
-            quality_str = get_string_input(stdscr, "Compression quality (1-100)", default_val="69")
-            if quality_str is None:
+
+            # 5. Quality
+            quality = _ask_validated(stdscr, "Compression quality (1-100)", str(saved_defaults['quality']), _parse_quality)
+            if quality is None:
                 status_msg = "ℹ️ Compression canceled."
                 status_msg_time = time.time()
                 continue
-            try:
-                quality = int(quality_str)
-                if not (1 <= quality <= 100):
-                    quality = 69
-            except ValueError:
-                quality = 69
  
-            save_style_input = get_string_input(stdscr, "Save: [o]riginals in subfolder, or [c]ompressed in subfolder? (o/c)", default_val="c")
-            if save_style_input is None:
+            # 6. Save style
+            save_style = _ask_choice(stdscr, "Save: [o]riginals in subfolder, or [c]ompressed in subfolder? (o/c)", saved_defaults['save_style'],
+                                     {'o': 'o', 'originals': 'o', 'c': 'c', 'compressed': 'c'},
+                                     "enter o or c")
+            if save_style is None:
                 status_msg = "ℹ️ Compression canceled."
-                status_msg_time = time.time()
-                continue
-            
-            save_style_raw = save_style_input.lower()
-            if save_style_raw in ['o', 'originals']:
-                save_style = 'o'
-            elif save_style_raw in ['c', 'compressed']:
-                save_style = 'c'
-            else:
-                status_msg = "⚠️ Aborted: Invalid save style option."
                 status_msg_time = time.time()
                 continue
             
             compression_root = None
             if recursive and save_style == 'o':
-                backup_loc_input = get_string_input(stdscr, "Save originals in: [r]oot directory or [e]ach relative directory? (r/e)", default_val="e")
-                if backup_loc_input is None:
+                # 7. Backup location
+                backup_loc = _ask_choice(stdscr, "Save originals in: [r]oot directory or [e]ach relative directory? (r/e)", saved_defaults['backup_loc'],
+                                         {'r': 'root', 'root': 'root', 'e': 'each', 'each': 'each', 'relative': 'each'},
+                                         "enter r or e")
+                if backup_loc is None:
                     status_msg = "ℹ️ Compression canceled."
                     status_msg_time = time.time()
                     continue
-                backup_loc_raw = backup_loc_input.lower()
-                if backup_loc_raw in ['r', 'root']:
+                backup_loc_choice = 'r' if backup_loc == 'root' else 'e'
+                if backup_loc == 'root':
                     compression_root = target_root
-                elif backup_loc_raw in ['e', 'each', 'relative']:
-                    compression_root = None
-                else:
-                    status_msg = "⚠️ Aborted: Invalid backup location option."
-                    status_msg_time = time.time()
-                    continue
+
+            # 8. Max width (0 = keep original size)
+            max_width = _ask_validated(stdscr, "Max width in pixels (0 = keep original size)", str(saved_defaults['max_width']), _parse_max_width)
+            if max_width is None:
+                status_msg = "ℹ️ Compression canceled."
+                status_msg_time = time.time()
+                continue
+
+            # 9. Dry run (preview only, no files changed)
+            dry_run = _ask_validated(stdscr, "Dry run only (no files changed)? ([y]es/[n]o)", saved_defaults['dry_run'], _parse_yes_no)
+            if dry_run is None:
+                status_msg = "ℹ️ Compression canceled."
+                status_msg_time = time.time()
+                continue
+
+            # 10. Parallel workers
+            workers = _ask_validated(stdscr, "Parallel workers (1-32)", str(saved_defaults['workers']), _parse_workers)
+            if workers is None:
+                status_msg = "ℹ️ Compression canceled."
+                status_msg_time = time.time()
+                continue
+
+            # 11. Remember choices as defaults next time
+            remember = _ask_validated(stdscr, "Remember these choices as defaults next time? ([y]es/[n]o)", saved_defaults['remember'], _parse_yes_no)
+            if remember is None:
+                status_msg = "ℹ️ Compression canceled."
+                status_msg_time = time.time()
+                continue
+
+            choices = {
+                'scope': scope,
+                'confirm': confirm_choice,
+                'recursive': recursive_choice,
+                'format': 'j' if out_format == 'jpeg' else 'w',
+                'quality': quality,
+                'save_style': save_style,
+                'backup_loc': backup_loc_choice,
+                'max_width': max_width,
+                'dry_run': 'y' if dry_run else 'n',
+                'workers': workers,
+                'remember': 'y' if remember else 'n',
+            }
+            if remember:
+                save_compression_defaults(choices)
+            else:
+                clear_compression_defaults()
                 
             # Sort chronologically by birthtime/mtime to preserve timeline order
             target_files.sort(key=get_creation_time)
-            
+
             total_images = len(target_files)
             compressed_count = 0
             total_saved = 0
-            
-            for idx, filepath in enumerate(target_files):
-                # Live status indicator
-                progress_msg = f"⚙️ Compressing image {idx+1}/{total_images}... ({os.path.basename(filepath)})"
-                draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, progress_msg)
-                
-                success, saved_bytes = compress_single_image(filepath, out_format, quality, save_style=save_style, compression_root=compression_root)
+            processed_count = 0
+            skip_reasons = {}
+            cancelled = False
+
+            def _record_result(result):
+                nonlocal compressed_count, total_saved, processed_count
+                success, saved_bytes, reason = result
+                processed_count += 1
                 if success:
                     compressed_count += 1
                     total_saved += saved_bytes
-                    
-            if compressed_count > 0:
+                else:
+                    skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+
+            action = "Dry-running" if dry_run else "Compressing"
+            # Poll for ESC between files (timeout 0 = non-blocking getch);
+            # restore the main loop's timeout(100) afterwards.
+            stdscr.timeout(0)
+            try:
+                if workers > 1 and total_images > 1:
+                    draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                f"⚙️ {action} images in parallel ({workers} workers)... ESC to cancel.")
+                    executor = ThreadPoolExecutor(max_workers=workers)
+                    futures = {
+                        executor.submit(compress_task, (filepath, out_format, quality, save_style, compression_root, max_width, dry_run)): filepath
+                        for filepath in target_files
+                    }
+                    recorded = set()
+                    try:
+                        for future in as_completed(futures):
+                            if stdscr.getch() == 27:  # ESC cancels remaining work
+                                cancelled = True
+                                for pending in futures:
+                                    pending.cancel()
+                                break
+                            recorded.add(future)
+                            _record_result(future.result())
+                            draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame,
+                                        f"⚙️ {action} image {processed_count}/{total_images}... ESC to cancel.")
+                    finally:
+                        executor.shutdown(wait=True)
+                    if cancelled:
+                        # Count anything that finished while shutting down but was not yet recorded.
+                        for future in futures:
+                            if future in recorded or future.cancelled() or not future.done():
+                                continue
+                            try:
+                                _record_result(future.result())
+                            except Exception:
+                                pass
+                else:
+                    for idx, filepath in enumerate(target_files):
+                        if stdscr.getch() == 27:  # ESC cancels remaining files
+                            cancelled = True
+                            break
+                        # Live status indicator
+                        progress_msg = f"⚙️ {action} image {idx+1}/{total_images}... ({os.path.basename(filepath)})"
+                        draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, progress_msg)
+                        _record_result(compress_single_image(filepath, out_format, quality, save_style=save_style, compression_root=compression_root, max_width=max_width, dry_run=dry_run))
+            finally:
+                stdscr.timeout(100)
+
+            reason_labels = {
+                'not_smaller': 'not smaller',
+                'backup_exists': 'backup exists',
+                'output_exists': 'output exists',
+                'collision': 'name collision',
+                'animated': 'animated (skipped)',
+                'error': 'failed',
+            }
+            skip_detail = ", ".join(f"{count} {reason_labels.get(r, r)}" for r, count in skip_reasons.items())
+            if cancelled:
+                verb = "Dry run canceled" if dry_run else "Compression canceled"
+                status_msg = f"ℹ️ {verb} after {processed_count}/{total_images} images."
+                if compressed_count > 0:
+                    amount = humanize.naturalsize(total_saved)
+                    status_msg += f" Would save {amount}." if dry_run else f" Saved {amount}."
+                    if not dry_run:
+                        items = du_cache.scan_directory_tree(current_dir)
+                if skip_detail:
+                    status_msg += f" Skipped: {skip_detail}."
+            elif dry_run:
+                if compressed_count > 0:
+                    status_msg = f"🧪 Dry run done! Would compress {compressed_count}/{total_images} images. Would save ~{humanize.naturalsize(total_saved)}. No files changed."
+                    if skip_detail:
+                        status_msg += f" Skipped: {skip_detail}."
+                elif skip_detail:
+                    status_msg = f"🧪 Dry run done. Nothing would compress ({skip_detail}). No files changed."
+                else:
+                    status_msg = "🧪 Dry run done. No files changed."
+            elif compressed_count > 0:
                 status_msg = f"✅ Done! Compressed {compressed_count}/{total_images} images. Saved {humanize.naturalsize(total_saved)}."
+                if skip_detail:
+                    status_msg += f" Skipped: {skip_detail}."
                 items = du_cache.scan_directory_tree(current_dir)
+            elif skip_detail:
+                status_msg = f"ℹ️ Done. Nothing compressed ({skip_detail})."
             else:
                 status_msg = "ℹ️ Done. Original files were already smaller than compressed versions."
             status_msg_time = time.time()
