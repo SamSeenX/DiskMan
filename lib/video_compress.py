@@ -196,6 +196,12 @@ def _run_ffmpeg(cmd, duration, progress_callback=None, cancel_event=None, size_l
                     details.append(f"out {_fmt_bytes(total_size)}")
                     if size_limit and total_size >= size_limit:
                         oversize_now = True
+                    elif (size_limit and percent is not None and percent >= 10.0
+                          and total_size / (percent / 100.0) > size_limit * 1.05):
+                        # Projected final size already exceeds the input by
+                        # a safety margin at >=10% through: this encode can
+                        # never commit, so stop now instead of after an hour.
+                        oversize_now = True
                 except ValueError:
                     pass
             if percent and percent > 0.5:
