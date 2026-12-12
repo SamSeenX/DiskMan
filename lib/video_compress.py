@@ -295,6 +295,20 @@ def _bitrate_args(target_kbps):
             '-bufsize', f'{max(100, int(target_kbps * 2.2))}k']
 
 
+def _min_bitrate_kbps(info):
+    """Resolution-aware floor for the bitrate sizing mode.
+
+    A flat 250k floor lets a 1080p source be squeezed down to a few hundred
+    kbps and turn to mush. Below ~0.02 bits/pixel at 30fps even a good
+    encode looks blurry, so use that as the floor when the probe knows the
+    dimensions, falling back to the old flat floor otherwise.
+    """
+    width, height = info.get('width'), info.get('height')
+    if not width or not height:
+        return 250
+    return max(250, int(width * height * 30 * 0.02 / 1000))
+
+
 def _video_codec_args(container, crf, use_hw=False, codec='avc', sizing='crf', target_kbps=None):
     """ffmpeg video-codec args for one encode attempt.
 
@@ -402,7 +416,7 @@ def _build_ffmpeg_cmd(ffmpeg, filepath, temp_out, container, crf, audio, info, m
 def compress_single_video(filepath, container, crf, audio='copy', save_style='o',
                           compression_root=None, max_width=0, dry_run=False,
                           progress_callback=None, cancel_event=None,
-                          codec='avc', sizing='crf', target_pct=55, allow_larger=False):
+                          codec='avc', sizing='crf', target_pct=75, allow_larger=False):
     """Compress one video to a temp file first; only commit if the result is smaller.
 
     With `allow_larger=True` a larger result is kept anyway (saved_bytes is
@@ -421,7 +435,8 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
     `codec` is 'avc' (universal H.264), 'hevc' (smaller Mac/Apple-optimized
     encodes; some TVs/older devices cannot play them), or 'vp9' (forces a
     WebM container). `sizing` is 'crf' (use `crf`) or 'bitrate' (target
-    `target_pct`% of the probed source video bitrate, with a floor).
+    `target_pct`% of the probed source video bitrate, never below a
+    resolution-aware floor).
     `progress_callback(stage, percent, detail)` reports 'probing' info, live
     'encoding' percent (position/duration, speed, output size, ETA) and 'done'
     sizes. Setting `cancel_event` mid-encode aborts with reason 'cancelled'
@@ -439,7 +454,7 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
     try:
         target_pct = max(10, min(100, int(target_pct)))
     except (TypeError, ValueError):
-        target_pct = 55
+        target_pct = 75
     temp_out = None
     try:
         ffmpeg = shutil.which('ffmpeg')
@@ -477,7 +492,8 @@ def compress_single_video(filepath, container, crf, audio='copy', save_style='o'
                     audio_kbps = 128
                 src_video_kbps = max(1, total_kbps - audio_kbps)
             if src_video_kbps > 0:
-                target_kbps = max(250, int(src_video_kbps * target_pct / 100))
+                target_kbps = max(_min_bitrate_kbps(info),
+                                  int(src_video_kbps * target_pct / 100))
 
         ext = CONTAINER_EXTENSIONS.get(container, '.mp4')
         base_name_no_ext = os.path.splitext(filename)[0]
@@ -600,7 +616,7 @@ def compress_task(task):
     The trailing items are optional for backward compatibility with older
     8-tuples. Top-level so it stays picklable if a process pool is ever used.
     """
-    task = tuple(task) + ('avc', 'crf', 55, False)
+    task = tuple(task) + ('avc', 'crf', 75, False)
     (filepath, container, crf, audio, save_style, compression_root, max_width,
      dry_run, codec, sizing, target_pct, allow_larger) = task[:12]
     return compress_single_video(
