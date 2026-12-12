@@ -45,7 +45,7 @@ from lib.file_operations import (
     export_report
 )
 from lib.bookmarks import add_bookmark, list_bookmarks
-from lib.system_cache import scan_cache_folders, clear_folder
+from lib.system_cache import scan_cache_folders, clear_folder, open_in_file_manager
 
 
 def _parse_yes_no(value):
@@ -419,23 +419,34 @@ def curses_main(stdscr):
 
         elif ch in [ord('w'), ord('W')]: # Wipe System Cache / temp folders
             cache_folders = scan_cache_folders()
-            options = [f"{humanize.naturalsize(c[3]):<10} │ {c[2]} ({c[0]})" for c in cache_folders]
+            options = []
+            for c in cache_folders:
+                marker = "📂 opens folder │ " if c[5] == 'open' else ""
+                options.append(f"{marker}{humanize.naturalsize(c[3]):<10} │ {c[2]} ({c[0]})")
             def draw_bg():
                 draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, status_msg)
             
             sel_idx = show_modal_list(stdscr, "System Cache Cleaner", options, draw_bg)
             if sel_idx is not None:
                 folder_info = cache_folders[sel_idx]
-                path, name, desc, size, _ = folder_info
-                confirm = get_string_input(stdscr, f"Clear all files in {name}? Type 'yes':")
-                if confirm.lower() == "yes":
-                    success, msg, freed = clear_folder(path)
-                    if success:
-                        status_msg = f"✅ Freed {humanize.naturalsize(freed)}: {msg}"
-                        items = du_cache.scan_directory_tree(current_dir)
+                path, name, desc, size, _, action = folder_info
+                if action == 'open':
+                    # User data (e.g. Trash): open it so the user decides what to delete
+                    if open_in_file_manager(path):
+                        status_msg = f"📂 Opened {name} - review and delete what you like"
                     else:
-                        status_msg = f"❌ Error: {msg}"
+                        status_msg = f"❌ Could not open {path}"
                     status_msg_time = time.time()
+                else:
+                    confirm = get_string_input(stdscr, f"Clear all files in {name}? Type 'yes':")
+                    if confirm.lower() == "yes":
+                        success, msg, freed = clear_folder(path)
+                        if success:
+                            status_msg = f"✅ Freed {humanize.naturalsize(freed)}: {msg}"
+                            items = du_cache.scan_directory_tree(current_dir)
+                        else:
+                            status_msg = f"❌ Error: {msg}"
+                        status_msg_time = time.time()
 
         elif ch == ord('v'): # Cycle color themes forward
             theme_index = (theme_index + 1) % len(THEMES)

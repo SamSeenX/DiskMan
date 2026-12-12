@@ -6,7 +6,13 @@ Detects common cache/temp folders based on OS.
 import os
 import sys
 import shutil
+import subprocess
 from .utils import get_size, start_spinner, stop_spinner, is_hidden
+
+# Actions for cache entries: 'clear' wipes the folder, 'open' only opens it
+# in the file manager so the user decides what to delete (Trash).
+ACTION_CLEAR = 'clear'
+ACTION_OPEN = 'open'
 
 # macOS cache locations
 MACOS_CACHE_PATHS = [
@@ -29,9 +35,12 @@ MACOS_CACHE_PATHS = [
     ("~/Library/Application Support/Spotify/PersistentCache", "Spotify Cache"),
     ("~/.docker", "Docker Data"),
     ("/tmp", "System Temp - Temporary files"),
-    ("~/Downloads", "Downloads Folder"),
     ("~/.Trash", "Trash - Files pending deletion"),
 ]
+
+# Entries that must never be wiped by the cleaner: they hold user files.
+# Selecting one opens it in the file manager so the user decides.
+OPEN_ONLY_TEMPLATES = {"~/.Trash", "~/.local/share/Trash"}
 
 # Windows cache locations
 WINDOWS_CACHE_PATHS = [
@@ -42,7 +51,6 @@ WINDOWS_CACHE_PATHS = [
     ("%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles", "Firefox Cache"),
     ("%LOCALAPPDATA%\\npm-cache", "NPM Cache"),
     ("%APPDATA%\\Code\\Cache", "VS Code Cache"),
-    ("%USERPROFILE%\\Downloads", "Downloads Folder"),
     ("C:\\Windows\\Temp", "System Temp"),
 ]
 
@@ -59,7 +67,6 @@ LINUX_CACHE_PATHS = [
     ("~/.config/google-chrome/Default/Cache", "Chrome Cache"),
     ("~/.mozilla/firefox", "Firefox Data"),
     ("~/.config/Code/Cache", "VS Code Cache"),
-    ("~/Downloads", "Downloads Folder"),
 ]
 
 
@@ -83,7 +90,7 @@ def expand_path(path):
 def scan_cache_folders():
     """Scan system cache folders and return sizes.
     
-    Returns: list of (path, name, description, size, exists)
+    Returns: list of (path, name, description, size, exists, action)
     """
     start_spinner("Scanning system cache folders...")
     
@@ -93,15 +100,16 @@ def scan_cache_folders():
     for path_template, description in paths:
         path = expand_path(path_template)
         name = os.path.basename(path) or path
+        action = ACTION_OPEN if path_template in OPEN_ONLY_TEMPLATES else ACTION_CLEAR
         
         if os.path.exists(path):
             try:
                 size = get_size(path)
-                results.append((path, name, description, size, True))
+                results.append((path, name, description, size, True, action))
             except (OSError, PermissionError):
-                results.append((path, name, description, 0, True))
+                results.append((path, name, description, 0, True, action))
         else:
-            results.append((path, name, description, 0, False))
+            results.append((path, name, description, 0, False, action))
     
     # Sort by size (largest first), only existing folders
     results = [r for r in results if r[4]]  # Only existing
@@ -109,6 +117,20 @@ def scan_cache_folders():
     
     stop_spinner()
     return results
+
+
+def open_in_file_manager(path):
+    """Open a folder in the OS file manager (Finder/Explorer/Linux)."""
+    try:
+        if sys.platform == 'darwin':
+            subprocess.run(['open', path], check=False)
+        elif sys.platform == 'win32':
+            os.startfile(path)
+        else:
+            subprocess.run(['xdg-open', path], check=False)
+        return True
+    except OSError:
+        return False
 
 
 def clear_folder(path, keep_folder=True):
