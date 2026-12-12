@@ -1,43 +1,10 @@
 import os
 import sys
-import shutil
 import threading
-import subprocess
 import queue
 import time
 from .cache import DirectoryCache
-
-HAS_DU = shutil.which('du') is not None
-
-def calculate_dir_size_python(path):
-    total = 0
-    try:
-        for root, dirs, files in os.walk(path):
-            for f in files:
-                try:
-                    total += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return total
-
-
-def get_single_dir_size(path):
-    """Calculate size of a single directory using du or fallback python walker."""
-    if HAS_DU:
-        try:
-            # No timeout: this runs in a background worker, and abandoning du
-            # halfway only to redo the walk in Python would be strictly slower.
-            proc = subprocess.run(['du', '-s', '-k', path], stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True)
-            if proc.returncode == 0:
-                parts = proc.stdout.strip().split('\t', 1)
-                if len(parts) >= 1:
-                    return int(parts[0]) * 1024
-        except Exception:
-            pass
-    return calculate_dir_size_python(path)
+from .du_scan import get_dir_sizes, get_single_dir_size, HAS_DU  # noqa: F401 (re-exported)
 
 
 class CursesDirectoryCache(DirectoryCache):
@@ -147,17 +114,22 @@ class CursesDirectoryCache(DirectoryCache):
         self.cache[self.scan_root] = self._apply_filters_and_sort(items)
         self.sizes[self.scan_root] = sum(item[1] for item in items if item[1] >= 0)
  
-        # Submit individual size calculations one-by-one to ThreadPoolExecutor
+        # Submit individual size calculations one-by-one to the worker pool
         for path in needs_size_calc:
             def make_task(p):
                 def task():
-                    sz = get_single_dir_size(p)
-                    self.sizes[p] = sz
+                    # One du pass fills p *and every subdirectory* below it,
+                    # so navigating deeper never re-walks the same bytes.
+                    subtree = get_dir_sizes(p)
+                    sz = subtree.get(p, 0)
+                    for d, s in subtree.items():
+                        self.sizes[d] = s
                     
                     # Remove from active calculation tracking
                     with self.calculating_dirs_lock:
-                        if p in self.calculating_dirs:
-                            self.calculating_dirs.remove(p)
+                        for d in subtree:
+                            self.calculating_dirs.discard(d)
+                        self.calculating_dirs.discard(p)
                         if not self.calculating_dirs:
                             self.scan_start_time = None
                     
