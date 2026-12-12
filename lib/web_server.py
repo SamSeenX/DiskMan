@@ -3,6 +3,7 @@
 Web Dashboard Server for DiskMan.
 Provides a full-featured web interface for disk analysis.
 """
+import gzip
 import hashlib
 import io
 import os
@@ -64,6 +65,14 @@ def _contained_path(path):
     return real if _is_within(real, os.path.realpath(root)) else None
 
 
+def _int_param(params, name, default):
+    """Parse a query parameter as int, falling back to the default."""
+    try:
+        return int(params.get(name, [str(default)])[0])
+    except (ValueError, TypeError):
+        return default
+
+
 def _is_cache_folder(path):
     """True if path is one of the known system cache folders."""
     if not path:
@@ -91,12 +100,14 @@ CHART_COLORS = [
 ]
 
 
-def get_folder_data(path, auto_rescan=True):
+def get_folder_data(path, auto_rescan=True, page=1, per_page=100):
     """Get folder contents formatted for the dashboard.
     
     Args:
         path: Directory path to get data for
         auto_rescan: If True, rescan when navigating outside cached area
+        page: 1-based page of the children listing
+        per_page: Children per page (capped at 1000)
     """
     global _cache
     
@@ -179,6 +190,13 @@ def get_folder_data(path, auto_rescan=True):
     parent_path = os.path.dirname(path)
     has_parent = parent_path != path  # Not at filesystem root
     
+    # Paginate the children listing
+    total_children = len(children)
+    per_page = max(1, min(int(per_page or 100), 1000))
+    total_pages = max(1, (total_children + per_page - 1) // per_page)
+    page = max(1, min(int(page or 1), total_pages))
+    start = (page - 1) * per_page
+    
     return {
         'path': path,
         'name': os.path.basename(path) or path,
@@ -187,7 +205,11 @@ def get_folder_data(path, auto_rescan=True):
         'parent': parent_path if has_parent else None,
         'scan_root': scan_root,
         'breadcrumbs': breadcrumbs,
-        'children': children,
+        'children': children[start:start + per_page],
+        'page': page,
+        'per_page': per_page,
+        'total_pages': total_pages,
+        'total_children': total_children,
         'file_count': file_count,
         'folder_count': folder_count
     }
@@ -483,7 +505,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         return None
     
     def send_json(self, data, status=200):
-        """Send a JSON response."""
+        """Send a JSON response (gzip-compressed when the client accepts it)."""
+        payload = json.dumps(data).encode()
+        use_gzip = 'gzip' in self.headers.get('Accept-Encoding', '')
+        if use_gzip:
+            payload = gzip.compress(payload)
         try:
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
@@ -491,8 +517,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if origin:
                 self.send_header('Access-Control-Allow-Origin', origin)
                 self.send_header('Vary', 'Origin')
+            if use_gzip:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
+            self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
-            self.wfile.write(json.dumps(data).encode())
+            self.wfile.write(payload)
         except BrokenPipeError:
             pass  # Client disconnected, ignore
     
@@ -643,7 +673,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         # API endpoints
         if path == '/api/folder':
             folder_path = params.get('path', [_current_dir or os.path.expanduser('~')])[0]
-            data = get_folder_data(folder_path)
+            data = get_folder_data(folder_path,
+                                   page=_int_param(params, 'page', 1),
+                                   per_page=_int_param(params, 'per_page', 100))
             if data:
                 self.send_json(data)
             else:

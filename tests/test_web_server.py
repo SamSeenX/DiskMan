@@ -1,4 +1,5 @@
 """HTTP tests for the web dashboard server endpoints."""
+import gzip
 import json
 import os
 import tempfile
@@ -114,6 +115,39 @@ class WebServerTest(unittest.TestCase):
             with self._get(url) as resp:
                 resp.read()
             self.assertEqual(len(calls), 2)
+
+    def test_folder_pagination(self):
+        many = os.path.join(self.root, 'many')
+        os.makedirs(many)
+        for i in range(500):
+            open(os.path.join(many, f'f{i:03d}.txt'), 'w').close()
+        du_cache.scan_directory_tree(many)
+        url = '/api/folder?path=' + urllib.parse.quote(many)
+        with self._get(url + '&per_page=100') as resp:
+            body = json.loads(resp.read())
+        self.assertEqual(body['total_children'], 500)
+        self.assertEqual(body['total_pages'], 5)
+        self.assertEqual(len(body['children']), 100)
+        self.assertEqual(body['page'], 1)
+        with self._get(url + '&per_page=100&page=5') as resp:
+            body = json.loads(resp.read())
+        self.assertEqual(len(body['children']), 100)
+        self.assertEqual(body['page'], 5)
+        with self._get(url + '&per_page=100&page=99') as resp:
+            body = json.loads(resp.read())
+        self.assertEqual(body['page'], 5)  # clamped to the last page
+        with self._get(url + '&per_page=abc&page=-3') as resp:
+            body = json.loads(resp.read())
+        self.assertEqual(body['page'], 1)
+        self.assertEqual(body['per_page'], 100)
+
+    def test_gzip_encoding(self):
+        req = urllib.request.Request(
+            self.base + '/api/folder', headers={'Accept-Encoding': 'gzip'})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.headers.get('Content-Encoding'), 'gzip')
+            body = json.loads(gzip.decompress(resp.read()))
+        self.assertIn('children', body)
 
     def test_uncached_folder_scans_in_background(self):
         other = os.path.realpath(os.path.join(self.tmp, 'other'))
