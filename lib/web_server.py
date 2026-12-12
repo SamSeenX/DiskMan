@@ -5,6 +5,7 @@ Provides a full-featured web interface for disk analysis.
 """
 import os
 import json
+import secrets
 import shutil
 import threading
 import webbrowser
@@ -15,6 +16,8 @@ import humanize
 # Reference to the cache will be set when server starts
 _cache = None
 _current_dir = None
+# Per-session token required on POST endpoints (set in start_dashboard).
+_auth_token = None
 
 
 def _is_within(path, root):
@@ -393,12 +396,25 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         """Suppress default logging."""
         pass
     
+    def _cors_origin(self):
+        """The request Origin if it is a localhost page, else None."""
+        origin = self.headers.get('Origin')
+        if not origin:
+            return None
+        parsed = urlparse(origin)
+        if parsed.scheme == 'http' and parsed.hostname in ('localhost', '127.0.0.1'):
+            return origin
+        return None
+    
     def send_json(self, data, status=200):
         """Send a JSON response."""
         try:
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
-            self.send_header('Access-Control-Allow-Origin', '*')
+            origin = self._cors_origin()
+            if origin:
+                self.send_header('Access-Control-Allow-Origin', origin)
+                self.send_header('Vary', 'Origin')
             self.end_headers()
             self.wfile.write(json.dumps(data).encode())
         except BrokenPipeError:
@@ -502,6 +518,26 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         except Exception as e:
             self.send_error(500, str(e))
     
+    def serve_dashboard(self):
+        """Serve dashboard.html with the session token injected."""
+        html_path = os.path.join(self.static_dir, 'dashboard.html')
+        try:
+            with open(html_path, 'r', encoding='utf-8') as f:
+                html = f.read()
+        except OSError:
+            self.send_error(404)
+            return
+        html = html.replace('__DISKMAN_TOKEN__', _auth_token or '')
+        body = html.encode('utf-8')
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except BrokenPipeError:
+            pass
+    
     def do_GET(self):
         """Handle GET requests."""
         parsed = urlparse(self.path)
@@ -565,10 +601,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             file_path = params.get('path', [''])[0]
             self.serve_media(file_path)
         
-        elif path == '/' or path == '/index.html':
-            # Serve the dashboard
-            self.path = '/dashboard.html'
-            super().do_GET()
+        elif path in ('/', '/index.html', '/dashboard.html'):
+            # Serve the dashboard with the session token injected
+            self.serve_dashboard()
         
         else:
             # Serve static files
@@ -576,6 +611,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     
     def do_POST(self):
         """Handle POST requests."""
+        token = self.headers.get('X-DiskMan-Token', '')
+        if not _auth_token or not secrets.compare_digest(token, _auth_token):
+            self.send_error_json("Invalid or missing session token", 403)
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         
@@ -632,9 +671,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_OPTIONS(self):
         """Handle CORS preflight requests."""
         self.send_response(200)
-        self.send_header('Access-Control-Allow-Origin', '*')
+        origin = self._cors_origin()
+        if origin:
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-DiskMan-Token')
         self.end_headers()
 
 
@@ -647,9 +689,10 @@ def start_dashboard(cache, current_dir=None, port=5001, open_browser=True):
         port: Port to run the server on
         open_browser: Whether to open browser automatically
     """
-    global _cache, _current_dir
+    global _cache, _current_dir, _auth_token
     _cache = cache
     _current_dir = current_dir or cache.get_scan_root() or os.path.expanduser('~')
+    _auth_token = secrets.token_hex(16)
     
     server = ThreadingHTTPServer(('localhost', port), DashboardHandler)
     
