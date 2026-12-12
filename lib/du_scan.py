@@ -63,18 +63,28 @@ def get_dir_sizes(path):
     A single `du -k` pass fills the whole subtree. Partial output is still
     useful (du exits non-zero on unreadable entries but prints what it saw),
     so the Python fallback only runs when du produced nothing at all.
+
+    The root is resolved first: du does not follow a symlinked argument
+    (/tmp -> /private/tmp on macOS). The original key is aliased to the
+    resolved size so callers can look up the path they passed in.
     """
     path = os.path.abspath(path)
+    real = os.path.realpath(path)
+    sizes = None
     if HAS_DU:
         try:
-            proc = subprocess.run(['du', '-k', path], stdout=subprocess.PIPE,
+            proc = subprocess.run(['du', '-k', real], stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True)
-            sizes = _parse_du(proc.stdout)
-            if path in sizes:
-                return sizes
+            parsed = _parse_du(proc.stdout)
+            if real in parsed:
+                sizes = parsed
         except Exception:
             pass
-    return _walk_sizes(path)
+    if sizes is None:
+        sizes = _walk_sizes(real)
+    if real != path and real in sizes:
+        sizes[path] = sizes[real]
+    return sizes
 
 
 def get_single_dir_size(path):

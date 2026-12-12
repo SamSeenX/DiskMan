@@ -24,14 +24,15 @@ class DuScanTest(TempTreeMixin, unittest.TestCase):
 
     def test_get_dir_sizes_covers_whole_subtree(self):
         sizes = du_scan.get_dir_sizes(self.tmp)
+        root = os.path.realpath(self.tmp)
         for rel in ('a', 'a/sub', 'b', 'c'):
-            self.assertIn(os.path.join(self.tmp, rel), sizes)
+            self.assertIn(os.path.join(root, rel), sizes)
         # du counts allocated blocks, so only lower bounds are exact.
-        self.assertGreaterEqual(sizes[self.tmp], 160)
-        self.assertGreaterEqual(sizes[os.path.join(self.tmp, 'a')], 150)
+        self.assertGreaterEqual(sizes[root], 160)
+        self.assertGreaterEqual(sizes[os.path.join(root, 'a')], 150)
         self.assertGreaterEqual(
-            sizes[os.path.join(self.tmp, 'a')],
-            sizes[os.path.join(self.tmp, 'a', 'sub')])
+            sizes[os.path.join(root, 'a')],
+            sizes[os.path.join(root, 'a', 'sub')])
 
     def test_get_single_dir_size(self):
         self.assertGreaterEqual(du_scan.get_single_dir_size(self.tmp), 160)
@@ -40,6 +41,14 @@ class DuScanTest(TempTreeMixin, unittest.TestCase):
     def test_missing_path_does_not_raise(self):
         sizes = du_scan.get_dir_sizes(os.path.join(self.tmp, 'missing'))
         self.assertIsInstance(sizes, dict)
+
+    def test_symlinked_root_is_resolved(self):
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(os.path.join(self.tmp, 'a'), link)
+        sizes = du_scan.get_dir_sizes(link)
+        self.assertIn(link, sizes)
+        self.assertGreaterEqual(sizes[link], 150)
+        self.assertGreaterEqual(du_scan.get_single_dir_size(link), 150)
 
 
 if __name__ == '__main__':
