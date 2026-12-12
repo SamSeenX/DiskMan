@@ -3,7 +3,8 @@ import curses
 import time
 import humanize
 from datetime import datetime
-from .curses_cache import du_cache, get_single_dir_size
+from .curses_cache import du_cache
+from .du_scan import get_dir_sizes
 from .theme import THEMES
 from .image_compress import get_funny_loading_message
 from .utils import get_file_metadata
@@ -454,13 +455,10 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
                                     du_cache.calculating_dirs.add(sub_path)
                                     def make_bg_task(p):
                                         def task():
-                                            sz = get_single_dir_size(p)
-                                            du_cache.sizes[p] = sz
-                                            with du_cache.calculating_dirs_lock:
-                                                if p in du_cache.calculating_dirs:
-                                                    du_cache.calculating_dirs.remove(p)
-                                                if not du_cache.calculating_dirs:
-                                                    du_cache.scan_start_time = None
+                                            # One pass fills p and its whole subtree
+                                            subtree = get_dir_sizes(p)
+                                            du_cache._finish_task(p, subtree)
+                                            du_cache._persist_subtree(subtree)
                                             du_cache.set_update_flag()
                                         return task
                                     du_cache.submit(make_bg_task(sub_path))

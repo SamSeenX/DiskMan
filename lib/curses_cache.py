@@ -2,7 +2,7 @@ import os
 import threading
 import time
 from .cache import DirectoryCache
-from .du_scan import get_dir_sizes, get_single_dir_size, HAS_DU  # noqa: F401 (re-exported)
+from .du_scan import get_dir_sizes
 from .scan_db import ScanDB
 from .scan_tasks import ScanTaskMixin
 from .worker_pool import WorkerPool
