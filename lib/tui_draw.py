@@ -1,5 +1,6 @@
 import os
 import curses
+import shutil
 import time
 import humanize
 from datetime import datetime
@@ -318,10 +319,35 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
 
     total_size_str = humanize.naturalsize(total_size)
     spinner_char = SPINNER_FRAMES[spinner_frame]
-    status_text = f"[ {total_size_str} │ {spinner_char} SCANNING... ]" if is_scanning else f"[ {total_size_str} │ ✓ SCAN COMPLETE ]"
+    status_core = f"[ {total_size_str} │ {spinner_char} SCANNING... ]" if is_scanning else f"[ {total_size_str} │ ✓ SCAN COMPLETE ]"
     status_color = curses.color_pair(4) if is_scanning else curses.color_pair(3)
 
+    # Disk usage of the filesystem holding the scan: how full the disk is
+    # and how much of the used space this folder accounts for.
+    disk_full = disk_short = ''
+    try:
+        usage = shutil.disk_usage(du_cache.scan_root or current_dir)
+        if usage.total and usage.used:
+            used_pct = usage.used / usage.total * 100
+            folder_pct = total_size / usage.used * 100
+            folder_str = ('<0.1' if 0 < folder_pct < 0.1
+                          else f'{folder_pct:.1f}')
+            disk_full = (f"[ Disk {humanize.naturalsize(usage.used)}"
+                         f"/{humanize.naturalsize(usage.total)} ({used_pct:.0f}%)"
+                         f" │ {folder_str}% ]")
+            disk_short = f"[ {used_pct:.0f}% │ {folder_str}% ]"
+    except OSError:
+        pass
+
+    # Prefer the full disk segment, fall back to a short one, then none.
+    status_text = f"{status_core} {disk_full}".rstrip()
     status_x = width - len(status_text) - 3
+    if status_x <= 35 and disk_short:
+        status_text = f"{status_core} {disk_short}"
+        status_x = width - len(status_text) - 3
+    if status_x <= 35:
+        status_text = status_core
+        status_x = width - len(status_text) - 3
     if status_x > 35: # Make sure it doesn't overlap title on very narrow screens
         safe_addstr(1, status_x, status_text, status_color | curses.A_BOLD)
     
