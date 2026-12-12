@@ -1,8 +1,4 @@
-"""Every active (non-archive) Python file must stay within the line budget.
-
-Skipped by default while the M6 split is in progress; set
-DISKMAN_STRUCTURE_ENFORCE=1 to enforce it.
-"""
+"""Every active (non-archive) Python file must stay within the line budget."""
 import os
 import unittest
 
@@ -19,8 +15,6 @@ def _active_py_files():
                 yield os.path.join(dirpath, name)
 
 
-@unittest.skipUnless(os.environ.get('DISKMAN_STRUCTURE_ENFORCE') == '1',
-                     'enable with DISKMAN_STRUCTURE_ENFORCE=1 (M6 in progress)')
 class StructureTest(unittest.TestCase):
     def test_active_files_within_line_budget(self):
         offenders = []
