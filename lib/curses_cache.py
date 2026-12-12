@@ -20,9 +20,10 @@ class CursesDirectoryCache(DirectoryCache):
         self.calculating_dirs = set()
         self.scan_start_time = None
         
-        # Start worker threads
+        # Start worker threads - sizing is I/O bound, so a few more than the
+        # core count helps, but cap it to keep syscall pressure sane.
         self.workers = []
-        for _ in range(4):
+        for _ in range(min(8, os.cpu_count() or 2)):
             t = threading.Thread(target=self._worker, daemon=True)
             t.start()
             self.workers.append(t)
@@ -69,6 +70,22 @@ class CursesDirectoryCache(DirectoryCache):
                 return True
             return False
 
+    def _ancestor_calculating(self, path):
+        """True when a parent directory is already being sized.
+
+        The parent's du pass fills the whole subtree, so scheduling this
+        path too would duplicate the same walk. Caller holds the lock.
+        """
+        parent = os.path.dirname(path)
+        root = self.scan_root
+        while parent and root and parent.startswith(root):
+            if parent in self.calculating_dirs:
+                return True
+            if parent == root:
+                break
+            parent = os.path.dirname(parent)
+        return False
+
     def scan_directory_tree(self, root_path):
         self.scan_root = os.path.realpath(root_path)
         self.scanned_directories.add(self.scan_root)
@@ -95,7 +112,8 @@ class CursesDirectoryCache(DirectoryCache):
                             size = -1
                             # Deduplicate background tasks: only scan if not already in progress
                             with self.calculating_dirs_lock:
-                                if path not in self.calculating_dirs:
+                                if (path not in self.calculating_dirs
+                                        and not self._ancestor_calculating(path)):
                                     self.calculating_dirs.add(path)
                                     if self.scan_start_time is None:
                                         self.scan_start_time = time.time()
@@ -135,22 +153,42 @@ class CursesDirectoryCache(DirectoryCache):
                     
                     target_dir = os.path.dirname(p)
                     with self.cache_updated_lock:
+                        changed_visible = False
+                        # Refresh every cached listing inside the subtree with
+                        # the exact du sizes (a -1 placeholder becomes real,
+                        # or a stale value is replaced).
+                        for d in subtree:
+                            curr_items = self.cache.get(d)
+                            if not curr_items:
+                                continue
+                            for i, (name, size, is_dir, is_hid, mtime) in enumerate(curr_items):
+                                if not is_dir:
+                                    continue
+                                new_size = self.sizes.get(os.path.join(d, name))
+                                if new_size is None or new_size == size:
+                                    continue
+                                curr_items[i] = (name, new_size, is_dir, is_hid, mtime)
+                                if d == self.scan_root:
+                                    changed_visible = True
+
+                        # Fold p's size into its parent's partial total. Only
+                        # when that parent is the visible dir: otherwise the
+                        # total may already be du-authoritative.
                         curr_items = self.cache.get(target_dir)
                         if curr_items:
-                            # Replace the finished entry in place instead of
-                            # rebuilding and re-sorting the whole directory list.
-                            old_size = None
                             for i, (name, size, is_dir, is_hid, mtime) in enumerate(curr_items):
                                 if os.path.join(target_dir, name) == p:
-                                    old_size = size
                                     curr_items[i] = (name, sz, is_dir, is_hid, mtime)
+                                    if target_dir == self.scan_root:
+                                        # Re-sum instead of folding a delta:
+                                        # the total may already be du-authoritative.
+                                        self.sizes[target_dir] = sum(
+                                            s for _, s, _, _, _ in curr_items if s >= 0)
+                                        changed_visible = True
                                     break
 
-                            # Only trigger UI refresh if the finished calculation matches current visible path
-                            if target_dir == self.scan_root and old_size is not None:
-                                # Fold the delta into the cached total instead of re-summing
-                                self.sizes[self.scan_root] += sz if old_size < 0 else sz - old_size
-                                self.cache_updated = True # Direct assignment since we already hold the lock
+                        if changed_visible:
+                            self.cache_updated = True # Direct assignment since we already hold the lock
                 return task
             
             self.submit(make_task(path))

@@ -43,6 +43,23 @@ class CursesCacheOnePassTest(TempTreeMixin, unittest.TestCase):
         by_name = {item[0]: item[1] for item in items}
         self.assertGreaterEqual(by_name['sub'], 100)
 
+    def test_ancestor_dedupe(self):
+        self.cache.scan_root = self.root
+        child = os.path.join(self.root, 'a')
+        grandchild = os.path.join(child, 'sub')
+        with self.cache.calculating_dirs_lock:
+            self.cache.calculating_dirs.add(child)
+            try:
+                self.assertTrue(self.cache._ancestor_calculating(grandchild))
+                self.assertFalse(self.cache._ancestor_calculating(
+                    os.path.join(self.root, 'missing')))
+            finally:
+                self.cache.calculating_dirs.discard(child)
+
+    def test_worker_count_bounded(self):
+        expected = min(8, os.cpu_count() or 2)
+        self.assertEqual(len(self.cache.workers), expected)
+
 
 if __name__ == '__main__':
     unittest.main()
