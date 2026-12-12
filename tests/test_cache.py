@@ -81,6 +81,19 @@ class DirectoryCacheTest(TempTreeMixin, unittest.TestCase):
         self.assertEqual(stats['.bin'], 155)
         self.assertEqual(stats['.txt'], 10)
 
+    def test_find_duplicates_cancel(self):
+        import threading
+        self.make_file('dup/x.bin', b'q' * 2048)
+        self.make_file('dup/y.bin', b'q' * 2048)
+        cache, _ = self._scan()
+        with mock.patch('lib.cache.start_spinner'), \
+                mock.patch('lib.cache.stop_spinner'), \
+                mock.patch('lib.cache.update_spinner_folder'):
+            self.assertEqual(len(cache.find_duplicates(self.tmp)), 1)
+            event = threading.Event()
+            event.set()
+            self.assertEqual(cache.find_duplicates(self.tmp, cancel_event=event), [])
+
     def test_prune_mtimes_bounds_growth(self):
         cache, _ = self._scan()
         self.assertIn(self.f1, cache.mtimes)

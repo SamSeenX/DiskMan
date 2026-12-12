@@ -248,12 +248,13 @@ class DirectoryCache:
         else:
             return 'recent'   # < 3 months
     
-    def find_duplicates(self, dir_path=None, min_size=1024):
+    def find_duplicates(self, dir_path=None, min_size=1024, cancel_event=None):
         """Find potential duplicate files by size, then verify with hash.
         
         Args:
             dir_path: Directory to search (defaults to scan_root)
             min_size: Minimum file size to consider (default 1KB)
+            cancel_event: threading.Event; checked between hash groups
         
         Returns sorted by wasted space (largest first).
         """
@@ -283,6 +284,8 @@ class DirectoryCache:
         processed = 0
         
         for size, paths in potential_dups.items():
+            if cancel_event is not None and cancel_event.is_set():
+                break
             processed += 1
             update_spinner_folder(f"Checking {processed}/{total_groups} groups")
 
