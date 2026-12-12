@@ -19,7 +19,8 @@ from lib.image_compress import (
     gather_images,
     get_creation_time,
     check_and_install_pillow,
-    compress_single_image
+    compress_single_image,
+    default_workers
 )
 from lib.video_compress import (
     is_video_file,
@@ -126,7 +127,7 @@ COMPRESSION_DEFAULTS_FILE = os.path.join(os.path.expanduser("~/.diskman"), "comp
 _COMPRESSION_BUILTIN_DEFAULTS = {
     'scope': 'f', 'confirm': 'y', 'recursive': 'y', 'format': 'j',
     'quality': 69, 'save_style': 'o', 'backup_loc': 'r',
-    'max_width': 0, 'dry_run': 'n', 'workers': 1, 'remember': 'y',
+    'max_width': 0, 'dry_run': 'n', 'workers': default_workers(), 'remember': 'y',
     'media': 'i', 'video_container': 'm', 'crf': 23, 'video_audio': 'c',
     # Video codec/sizing default to the smaller HEVC + capped-bitrate path
     # (Mac/modern-device optimized); 'u' is universal H.264 for TV/older

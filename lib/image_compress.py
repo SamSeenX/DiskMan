@@ -18,6 +18,15 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff'}
 EXCLUDED_DIR_NAMES = {'originals', 'jpeg', 'webp', 'mp4', 'webm', 'mkv'}
 
 
+def default_workers():
+    """Parallel workers for media compression unless the user chose a value.
+
+    Media work is largely spent in native encoders, so a few parallel jobs
+    help; more than four mostly adds memory pressure.
+    """
+    return max(1, min(4, os.cpu_count() or 1))
+
+
 def _fmt_bytes(n):
     n = float(n or 0)
     for unit in ('B', 'KB', 'MB', 'GB'):
