@@ -193,8 +193,10 @@ def show_modal_list(stdscr, title, options, draw_bg_fn):
                 pass
                 
         stdscr.refresh()
+        stdscr.timeout(-1)   # block for input: no idle repaint while open
         ch = stdscr.getch()
-        
+        stdscr.timeout(100)  # restore the main loop's timeout
+
         if ch in [curses.KEY_ENTER, 10, 13]: # ENTER select
             if is_empty:
                 return None
