@@ -211,6 +211,40 @@ def show_modal_list(stdscr, title, options, draw_bg_fn):
                 selected += 1
 
 
+def show_wait_modal(stdscr, title, draw_bg_fn, done_fn, cancel_event):
+    """Spinner modal until done_fn() is true or the user cancels with q.
+
+    Returns True when the work finished, False when the user cancelled.
+    """
+    frame = 0
+    try:
+        while not done_fn():
+            draw_bg_fn()
+            height, width = stdscr.getmaxyx()
+            modal_w = min(width - 10, 60)
+            start_y = height // 2
+            start_x = (width - modal_w) // 2
+            spinner_char = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
+            msg = f" {spinner_char} {title}  (q to cancel)"
+            try:
+                stdscr.addstr(start_y, start_x, " " * (modal_w - 2),
+                              curses.color_pair(2))
+                stdscr.addstr(start_y + 1, start_x, f"{msg:<{modal_w - 3}}",
+                              curses.color_pair(1) | curses.A_BOLD)
+            except curses.error:
+                pass
+            stdscr.refresh()
+            stdscr.timeout(100)
+            ch = stdscr.getch()
+            if ch in (ord('q'), ord('Q'), 27):
+                cancel_event.set()
+                return False
+            frame += 1
+        return True
+    finally:
+        stdscr.timeout(100)
+
+
 def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, status_msg=None,
                 status_segments=None):
     stdscr.erase()

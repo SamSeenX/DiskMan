@@ -30,6 +30,7 @@ from lib.video_compress import (
 from lib.tui_draw import (
     draw_screen,
     show_modal_list,
+    show_wait_modal,
     get_string_input,
     INPUT_BACK,
     SPINNER_FRAMES,
@@ -387,8 +388,24 @@ def curses_main(stdscr):
                         stdscr.clear() # Hard refresh screen
 
         elif ch in [ord('u'), ord('U')]: # Find duplicate files
-            dups = du_cache.find_duplicates(current_dir)
-            if not dups:
+            cancel_event = threading.Event()
+            dup_result = {}
+            def _find_dups_worker():
+                try:
+                    dup_result['dups'] = du_cache.find_duplicates(current_dir, cancel_event=cancel_event)
+                except Exception:
+                    dup_result['dups'] = []
+            dup_thread = threading.Thread(target=_find_dups_worker, daemon=True)
+            dup_thread.start()
+            def draw_dup_bg():
+                draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, status_msg)
+            finished = show_wait_modal(stdscr, "Finding duplicates...", draw_dup_bg,
+                                       lambda: not dup_thread.is_alive(), cancel_event)
+            dups = (dup_result.get('dups') or []) if finished else None
+            if dups is None:
+                status_msg = "⏹ Duplicate search cancelled."
+                status_msg_time = time.time()
+            elif not dups:
                 status_msg = "✅ No duplicates found."
                 status_msg_time = time.time()
             else:
