@@ -22,6 +22,26 @@ def _is_within(path, root):
     return bool(root) and (path == root or path.startswith(root + os.sep))
 
 
+def _contained_path(path):
+    """Realpath of path if it is inside the current scan root, else None."""
+    if not path or not _cache:
+        return None
+    root = _cache.get_scan_root()
+    if not root:
+        return None
+    real = os.path.realpath(path)
+    return real if _is_within(real, os.path.realpath(root)) else None
+
+
+def _is_cache_folder(path):
+    """True if path is one of the known system cache folders."""
+    if not path:
+        return False
+    from .system_cache import get_cache_paths, expand_path
+    real = os.path.realpath(path)
+    return any(real == os.path.realpath(expand_path(t)) for t, _ in get_cache_paths())
+
+
 def _stream_range(src, dst, length, chunk_size=64 * 1024):
     """Copy at most `length` bytes from src to dst in chunks (memory stays flat)."""
     while length > 0:
@@ -570,30 +590,33 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         
         if path == '/api/rescan':
-            target_path = data.get('path', _current_dir or os.path.expanduser('~'))
+            target_path = _contained_path(data.get('path') or _current_dir)
+            if not target_path:
+                self.send_error_json("Path outside the scanned folder", 400)
+                return
             success, msg = do_rescan(target_path)
             self.send_json({'success': success, 'message': msg})
         
         elif path == '/api/open':
-            target_path = data.get('path')
+            target_path = _contained_path(data.get('path'))
             if not target_path:
-                self.send_error_json("Path required", 400)
+                self.send_error_json("Path outside the scanned folder", 400)
                 return
             success, msg = do_open(target_path)
             self.send_json({'success': success, 'message': msg})
         
         elif path == '/api/delete':
-            target_path = data.get('path')
+            target_path = _contained_path(data.get('path'))
             if not target_path:
-                self.send_error_json("Path required", 400)
+                self.send_error_json("Path outside the scanned folder", 400)
                 return
             success, msg = do_delete(target_path)
             self.send_json({'success': success, 'message': msg})
         
         elif path == '/api/clear-cache':
             target_path = data.get('path')
-            if not target_path:
-                self.send_error_json("Path required", 400)
+            if not _is_cache_folder(target_path):
+                self.send_error_json("Not a known cache folder", 400)
                 return
             success, msg, freed = do_clear_cache(target_path)
             self.send_json({
