@@ -175,16 +175,22 @@ Select multiple items with:
 
 ```
 DiskMan/
-├── DiskMan.py      # Main V2 entry point
-├── DiskMan.py        # Legacy V1 (still works)
-├── lib/           # V2 modules
+├── DiskMan.py        # Entry point: curses TUI, or `--web` for the dashboard
+├── pyproject.toml    # Packaging metadata + `diskman` console script
+├── lib/
+│   ├── app/          # Curses app: loop, key handlers, compression wizard
+│   ├── tui/          # Drawing, header, modals, theme constants
+│   ├── web/          # Web dashboard server (routes, media, thumbnails)
+│   ├── image/        # Image compression pipeline
+│   ├── video/        # Video compression pipeline
+│   ├── utils/        # Formatting and filesystem helpers
 │   ├── cache.py      # Smart caching system
-│   ├── file_operations.py
-│   ├── ui.py         # User interface
-│   ├── utils.py      # Utilities
+│   ├── scan_db.py    # SQLite-backed scan cache
 │   ├── bookmarks.py  # Bookmarks system
-│   └── system_cache.py # Cache cleaner
-└── lib/              # Legacy V1 modules
+│   └── system_cache.py # System cache cleaner
+├── src/
+│   └── optimize_images.py  # Standalone image optimizer (img_config/img_animated/img_static)
+└── tests/            # Unit tests (python3 -m unittest discover -s tests -t .)
 ```
 
 ## ⚠️ Platform Compatibility
