@@ -106,6 +106,7 @@ class CursesDirectoryCache(ScanTaskMixin, DirectoryCache):
         return size
 
     def scan_directory_tree(self, root_path):
+        self.prune_mtimes()
         self.scan_root = os.path.realpath(root_path)
         self.scanned_directories.add(self.scan_root)
 

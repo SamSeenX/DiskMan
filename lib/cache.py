@@ -43,6 +43,8 @@ class DirectoryCache:
         self.show_hidden = True
         self.sort_mode = 'size'  # 'size', 'name', 'date'
         self.filter_text = None
+        # Upper bound for self.mtimes before file entries are pruned.
+        self.max_mtimes = 500_000
     
     def scan_directory_tree(self, root_path):
         """Deep scan from root, caching all directories with metadata."""
@@ -188,6 +190,17 @@ class DirectoryCache:
                 break
             current = parent
     
+    def prune_mtimes(self):
+        """Bound memory: drop file mtimes once the dict grows too large.
+
+        Directory mtimes are kept (they are the invalidation key for the
+        persistent scan cache). Pruned files show an 'unknown' age.
+        """
+        if len(self.mtimes) <= self.max_mtimes:
+            return
+        with self.sizes_lock:
+            self.mtimes = {p: m for p, m in self.mtimes.items() if p in self.cache}
+
     def set_filter(self, text):
         """Set filter text (None to clear)."""
         self.filter_text = text

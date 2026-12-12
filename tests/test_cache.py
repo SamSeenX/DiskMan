@@ -81,6 +81,16 @@ class DirectoryCacheTest(TempTreeMixin, unittest.TestCase):
         self.assertEqual(stats['.bin'], 155)
         self.assertEqual(stats['.txt'], 10)
 
+    def test_prune_mtimes_bounds_growth(self):
+        cache, _ = self._scan()
+        self.assertIn(self.f1, cache.mtimes)
+        cache.max_mtimes = 3
+        cache.prune_mtimes()
+        # File entries are dropped, directory entries kept.
+        self.assertNotIn(self.f1, cache.mtimes)
+        self.assertIn(self.tmp, cache.mtimes)
+        self.assertLessEqual(len(cache.mtimes), len(cache.cache))
+
     def test_readers_survive_concurrent_size_writes(self):
         import threading
         cache, _ = self._scan()
