@@ -3,10 +3,13 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 from lib import web_server
 from lib.curses_cache import du_cache
@@ -86,6 +89,35 @@ class WebServerTest(unittest.TestCase):
             html = resp.read().decode()
         self.assertIn("const TOKEN = 'test-token';", html)
         self.assertNotIn('__DISKMAN_TOKEN__', html)
+
+    def test_uncached_folder_scans_in_background(self):
+        other = os.path.realpath(os.path.join(self.tmp, 'other'))
+        os.makedirs(other)
+        with open(os.path.join(other, 'f.txt'), 'wb') as f:
+            f.write(b'z' * 50)
+        real_scan = du_cache.scan_directory_tree
+
+        def slow_scan(p):
+            time.sleep(0.5)
+            return real_scan(p)
+
+        url = '/api/folder?path=' + urllib.parse.quote(other)
+        with mock.patch.object(du_cache, 'scan_directory_tree', side_effect=slow_scan):
+            t0 = time.monotonic()
+            with self._get(url) as resp:
+                body = json.loads(resp.read())
+            # The request returns immediately instead of blocking on the scan.
+            self.assertLess(time.monotonic() - t0, 0.4)
+            self.assertEqual(body['status'], 'scanning')
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with self._get(url) as resp:
+                    body = json.loads(resp.read())
+                if 'children' in body:
+                    break
+                time.sleep(0.1)
+        self.assertIn('children', body)
+        self.assertIn('f.txt', [c['name'] for c in body['children']])
 
     def test_delete_outside_scan_root_rejected(self):
         status, body = self._post('/api/delete', {'path': self.outside})

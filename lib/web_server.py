@@ -18,6 +18,29 @@ _cache = None
 _current_dir = None
 # Per-session token required on POST endpoints (set in start_dashboard).
 _auth_token = None
+# Paths currently being scanned in the background (see get_folder_data).
+_scanning = set()
+_scanning_lock = threading.Lock()
+
+
+def _background_scan(path):
+    """Scan path in a daemon thread; clear the in-progress marker when done."""
+    try:
+        _cache.scan_directory_tree(path)
+    except Exception:
+        pass
+    finally:
+        with _scanning_lock:
+            _scanning.discard(path)
+
+
+def _start_background_scan(path):
+    """Start one background scan per path (no duplicates)."""
+    with _scanning_lock:
+        if path in _scanning:
+            return
+        _scanning.add(path)
+    threading.Thread(target=_background_scan, args=(path,), daemon=True).start()
 
 
 def _is_within(path, root):
@@ -89,22 +112,20 @@ def get_folder_data(path, auto_rescan=True):
         # or if it's a parent of scan_root
         is_outside_cache = not _is_within(path, scan_root)
     
-    # If outside cache and auto_rescan is enabled, rescan from the new path
-    if is_outside_cache and auto_rescan:
-        _cache.scan_directory_tree(path)
-        scan_root = path
+    # Uncached paths are scanned in the background; the client polls.
+    if auto_rescan and is_outside_cache:
+        _start_background_scan(path)
+        return {'status': 'scanning', 'path': path}
     
     # Get items from cache
     items = _cache.get_directory(path)
     
     if items is None:
-        # Not in cache - try scanning this specific path
+        # Not in cache - scan this specific path in the background
         if auto_rescan:
-            _cache.scan_directory_tree(path)
-            items = _cache.get_directory(path)
-            scan_root = path
-        if items is None:
-            return None
+            _start_background_scan(path)
+            return {'status': 'scanning', 'path': path}
+        return None
     
     # Calculate totals
     total_size = sum(item[1] for item in items)
@@ -611,16 +632,18 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     
     def do_POST(self):
         """Handle POST requests."""
+        parsed = urlparse(self.path)
+        path = parsed.path
+        
+        # Read request body first: replying before draining it resets the
+        # connection on the client mid-write.
+        content_length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(content_length).decode() if content_length > 0 else '{}'
+        
         token = self.headers.get('X-DiskMan-Token', '')
         if not _auth_token or not secrets.compare_digest(token, _auth_token):
             self.send_error_json("Invalid or missing session token", 403)
             return
-        parsed = urlparse(self.path)
-        path = parsed.path
-        
-        # Read request body
-        content_length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(content_length).decode() if content_length > 0 else '{}'
         
         try:
             data = json.loads(body) if body else {}

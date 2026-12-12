@@ -1271,10 +1271,24 @@
             return response.json();
         }
 
+        // Fetch folder data; the server scans uncached paths in the
+        // background and answers {"status": "scanning"}, so poll until done.
+        async function apiFolder(path) {
+            const url = path ? `/folder?path=${encodeURIComponent(path)}` : '/folder';
+            const deadline = Date.now() + 10 * 60 * 1000;
+            let data = await api(url);
+            while (data && data.status === 'scanning' && Date.now() < deadline) {
+                await new Promise(r => setTimeout(r, 600));
+                data = await api(url);
+            }
+            if (data && data.status === 'scanning') return null;
+            return data;
+        }
+
         // Initialize
         async function init() {
             // Load initial folder
-            const data = await api('/folder');
+            const data = await apiFolder();
             if (data && !data.error) {
                 currentPath = data.path;
                 renderFolder(data);
@@ -1652,7 +1666,7 @@
             }
 
             try {
-                const data = await api(`/folder?path=${encodeURIComponent(path)}`);
+                const data = await apiFolder(path);
 
                 hideScanningOverlay();
                 document.body.style.cursor = '';
