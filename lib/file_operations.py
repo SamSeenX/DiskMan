@@ -65,7 +65,7 @@ def delete_item(item_path, use_trash=True):
         return False, str(e)
 
 
-def copy_item(source_path, dest_path, progress_callback=None):
+def copy_item(source_path, dest_path):
     """Copy a file or directory to destination."""
     try:
         name = os.path.basename(source_path)
@@ -78,7 +78,7 @@ def copy_item(source_path, dest_path, progress_callback=None):
             shutil.copytree(source_path, dest_path)
         else:
             start_spinner(f"Copying file: {name}...")
-            _copy_with_progress(source_path, dest_path)
+            shutil.copy2(source_path, dest_path)  # Preserves metadata
         
         stop_spinner()
         return True, dest_path
@@ -102,22 +102,6 @@ def move_item(source_path, dest_path):
     except Exception as e:
         stop_spinner()
         return False, str(e)
-
-
-def _copy_with_progress(source_path, dest_path):
-    """Copy file with progress display."""
-    file_size = os.path.getsize(source_path)
-    
-    with open(source_path, 'rb') as fsrc:
-        with open(dest_path, 'wb') as fdst:
-            copied = 0
-            chunk_size = 1024 * 1024  # 1MB
-            while True:
-                chunk = fsrc.read(chunk_size)
-                if not chunk:
-                    break
-                fdst.write(chunk)
-                copied += len(chunk)
 
 
 def get_item_details(item_path):

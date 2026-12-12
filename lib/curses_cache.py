@@ -27,8 +27,10 @@ def get_single_dir_size(path):
     """Calculate size of a single directory using du or fallback python walker."""
     if HAS_DU:
         try:
-            cmd = ['du', '-s', '-k', path]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            # No timeout: this runs in a background worker, and abandoning du
+            # halfway only to redo the walk in Python would be strictly slower.
+            proc = subprocess.run(['du', '-s', '-k', path], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
             if proc.returncode == 0:
                 parts = proc.stdout.strip().split('\t', 1)
                 if len(parts) >= 1:
@@ -88,6 +90,11 @@ class CursesDirectoryCache(DirectoryCache):
         with self.cache_updated_lock:
             self.cache_updated = True
 
+    def is_scanning(self):
+        """True while background size calculations are still running."""
+        with self.calculating_dirs_lock:
+            return bool(self.calculating_dirs)
+
     def check_and_clear_update_flag(self):
         with self.cache_updated_lock:
             if self.cache_updated:
@@ -106,7 +113,9 @@ class CursesDirectoryCache(DirectoryCache):
             for entry in os.scandir(self.scan_root):
                 try:
                     name = entry.name
-                    path = os.path.realpath(entry.path)
+                    # self.scan_root is already realpath'd, so joining is enough.
+                    # (realpath per entry lstat'd every path component - O(n) syscalls.)
+                    path = os.path.join(self.scan_root, name)
                     is_dir = entry.is_dir(follow_symlinks=False)
                     is_hid = name.startswith('.')
                     stat = entry.stat(follow_symlinks=False)
@@ -154,21 +163,21 @@ class CursesDirectoryCache(DirectoryCache):
                     
                     target_dir = os.path.dirname(p)
                     with self.cache_updated_lock:
-                        curr_items = self.cache.get(target_dir, [])
+                        curr_items = self.cache.get(target_dir)
                         if curr_items:
-                            updated = []
-                            for name, size, is_dir, is_hid, mtime in curr_items:
-                                item_path = os.path.realpath(os.path.join(target_dir, name))
-                                if item_path == p:
-                                    updated.append((name, sz, is_dir, is_hid, mtime))
-                                else:
-                                    updated.append((name, size, is_dir, is_hid, mtime))
-                            
-                            self.cache[target_dir] = self._apply_filters_and_sort(updated)
-                            
+                            # Replace the finished entry in place instead of
+                            # rebuilding and re-sorting the whole directory list.
+                            old_size = None
+                            for i, (name, size, is_dir, is_hid, mtime) in enumerate(curr_items):
+                                if os.path.join(target_dir, name) == p:
+                                    old_size = size
+                                    curr_items[i] = (name, sz, is_dir, is_hid, mtime)
+                                    break
+
                             # Only trigger UI refresh if the finished calculation matches current visible path
-                            if target_dir == self.scan_root:
-                                self.sizes[self.scan_root] = sum(item[1] for item in updated if item[1] >= 0)
+                            if target_dir == self.scan_root and old_size is not None:
+                                # Fold the delta into the cached total instead of re-summing
+                                self.sizes[self.scan_root] += sz if old_size < 0 else sz - old_size
                                 self.cache_updated = True # Direct assignment since we already hold the lock
                 return task
             

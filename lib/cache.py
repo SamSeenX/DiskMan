@@ -9,6 +9,24 @@ from datetime import datetime, timedelta
 from .utils import is_hidden, start_spinner, stop_spinner, update_spinner_folder
 
 
+def _file_hash(path, max_bytes=None):
+    """BLAKE2b hash of a file (or its first max_bytes); None if unreadable."""
+    digest = hashlib.blake2b()
+    try:
+        with open(path, 'rb') as f:
+            remaining = max_bytes
+            while remaining is None or remaining > 0:
+                chunk = f.read(65536 if remaining is None else min(65536, remaining))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if remaining is not None:
+                    remaining -= len(chunk)
+    except (OSError, PermissionError):
+        return None
+    return digest.hexdigest()
+
+
 class DirectoryCache:
     """Cache for directory contents with hierarchical size calculation and analysis."""
     
@@ -137,19 +155,19 @@ class DirectoryCache:
         self.scan_root = None
     
     def remove_item(self, item_path):
-        """Remove a specific item from cache."""
+        """Remove a specific item (and everything under it) from cache."""
         abs_path = os.path.abspath(item_path)
+        prefix = abs_path + os.sep
         item_size = self.sizes.get(abs_path, 0)
         parent_dir = os.path.dirname(abs_path)
         item_name = os.path.basename(abs_path)
-        
-        if abs_path in self.sizes:
-            del self.sizes[abs_path]
-        if abs_path in self.mtimes:
-            del self.mtimes[abs_path]
-        if abs_path in self.cache:
-            del self.cache[abs_path]
-        
+
+        # Purge the item and any cached descendants: deleting a directory
+        # must not leave its children behind in sizes/mtimes/cache.
+        for store in (self.sizes, self.mtimes, self.cache):
+            for key in [k for k in store if k == abs_path or k.startswith(prefix)]:
+                del store[key]
+
         if parent_dir in self.cache:
             self.cache[parent_dir] = [
                 item for item in self.cache[parent_dir] 
@@ -160,9 +178,10 @@ class DirectoryCache:
         while current and self.is_in_scope(current):
             if current in self.sizes:
                 self.sizes[current] -= item_size
-            current = os.path.dirname(current)
-            if current == os.path.dirname(current):
+            parent = os.path.dirname(current)
+            if parent == current:
                 break
+            current = parent
     
     def set_filter(self, text):
         """Set filter text (None to clear)."""
@@ -189,7 +208,7 @@ class DirectoryCache:
             return {}
         
         ext_sizes = {}
-        for path, size in self.sizes.items():
+        for path, size in self.sizes.copy().items():
             if path.startswith(target) and path not in self.cache:  # Not a directory
                 ext = os.path.splitext(path)[1].lower() or 'no extension'
                 ext_sizes[ext] = ext_sizes.get(ext, 0) + size
@@ -227,7 +246,7 @@ class DirectoryCache:
         
         # Group by size (skip tiny files)
         size_groups = {}
-        for path, size in self.sizes.items():
+        for path, size in self.sizes.copy().items():
             if path.startswith(target) and size >= min_size:
                 # Only consider files, not directories
                 if path not in self.cache:  # Not a directory
@@ -245,28 +264,34 @@ class DirectoryCache:
         for size, paths in potential_dups.items():
             processed += 1
             update_spinner_folder(f"Checking {processed}/{total_groups} groups")
-            
-            # Hash first 64KB of each file for quick comparison
-            hashes = {}
+
+            # Quick pass: hash the first 64KB of each file
+            quick_groups = {}
             for path in paths:
-                try:
-                    with open(path, 'rb') as f:
-                        file_hash = hashlib.md5(f.read(65536)).hexdigest()
-                    if file_hash not in hashes:
-                        hashes[file_hash] = []
-                    hashes[file_hash].append(path)
-                except (OSError, PermissionError):
-                    pass
-            
-            for file_hash, hash_paths in hashes.items():
-                if len(hash_paths) > 1:
-                    wasted = size * (len(hash_paths) - 1)
-                    duplicates.append({
-                        'size': size,
-                        'files': hash_paths,
-                        'wasted': wasted,
-                        'count': len(hash_paths)
-                    })
+                file_hash = _file_hash(path, max_bytes=65536)
+                if file_hash is not None:
+                    quick_groups.setdefault(file_hash, []).append(path)
+
+            # Same size and same first 64KB is not proof of a duplicate -
+            # verify each candidate group with a full-file hash.
+            for quick_paths in quick_groups.values():
+                if len(quick_paths) < 2:
+                    continue
+                full_groups = {}
+                for path in quick_paths:
+                    file_hash = _file_hash(path)
+                    if file_hash is not None:
+                        full_groups.setdefault(file_hash, []).append(path)
+
+                for hash_paths in full_groups.values():
+                    if len(hash_paths) > 1:
+                        wasted = size * (len(hash_paths) - 1)
+                        duplicates.append({
+                            'size': size,
+                            'files': hash_paths,
+                            'wasted': wasted,
+                            'count': len(hash_paths)
+                        })
         
         # Sort by wasted space (largest first)
         duplicates.sort(key=lambda x: x['wasted'], reverse=True)
@@ -289,7 +314,7 @@ class DirectoryCache:
         results = []
         
         # Search through all cached paths
-        for path, size in self.sizes.items():
+        for path, size in self.sizes.copy().items():
             if not path.startswith(target):
                 continue
             
@@ -328,7 +353,7 @@ class DirectoryCache:
         results = []
         
         # Get all files from cache (use cache dict to avoid os.path.isdir calls)
-        for path, size in self.sizes.items():
+        for path, size in self.sizes.copy().items():
             if not path.startswith(target):
                 continue
             # Only include files, not directories (directories are keys in self.cache)

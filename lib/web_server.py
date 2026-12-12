@@ -5,6 +5,7 @@ Provides a full-featured web interface for disk analysis.
 """
 import os
 import json
+import shutil
 import threading
 import webbrowser
 from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,21 @@ import humanize
 # Reference to the cache will be set when server starts
 _cache = None
 _current_dir = None
+
+
+def _is_within(path, root):
+    """True if path is root or inside it (prefix-safe: /a/bc is not in /a/b)."""
+    return bool(root) and (path == root or path.startswith(root + os.sep))
+
+
+def _stream_range(src, dst, length, chunk_size=64 * 1024):
+    """Copy at most `length` bytes from src to dst in chunks (memory stays flat)."""
+    while length > 0:
+        chunk = src.read(min(chunk_size, length))
+        if not chunk:
+            break
+        dst.write(chunk)
+        length -= len(chunk)
 
 # Color palette for pie chart slices
 CHART_COLORS = [
@@ -48,7 +64,7 @@ def get_folder_data(path, auto_rescan=True):
     if scan_root:
         # Path is outside if it doesn't start with scan_root
         # or if it's a parent of scan_root
-        is_outside_cache = not path.startswith(scan_root) or len(path) < len(scan_root)
+        is_outside_cache = not _is_within(path, scan_root)
     
     # If outside cache and auto_rescan is enabled, rescan from the new path
     if is_outside_cache and auto_rescan:
@@ -82,7 +98,7 @@ def get_folder_data(path, auto_rescan=True):
         breadcrumbs.insert(0, {
             'name': name,
             'path': current,
-            'in_cache': scan_root and current.startswith(scan_root)
+            'in_cache': _is_within(current, scan_root)
         })
         parent = os.path.dirname(current)
         if parent == current:  # Reached filesystem root
@@ -142,15 +158,21 @@ def get_stats():
     # Count all files and folders
     total_files = 0
     total_folders = 0
-    total_size = 0
     
+    # Each entry appears exactly once in its parent's list, so counting
+    # entries is safe - but summing every entry's size would count a
+    # subtree once as a directory entry and again as its children.
     for dir_path, items in _cache.cache.items():
         for name, size, is_dir, is_hidden, mtime in items:
             if is_dir:
                 total_folders += 1
             else:
                 total_files += 1
-            total_size += size
+
+    # The maintained scan-root total already includes everything below it
+    total_size = _cache.sizes.get(scan_root)
+    if total_size is None:
+        total_size = sum(item[1] for item in _cache.cache.get(scan_root, []) if item[1] >= 0)
     
     return {
         'scan_root': scan_root,
@@ -392,17 +414,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.send_error(400, "Not an image file")
             return
         
-        # Serve the file
+        # Serve the file (streamed - thumbnails can still be large)
         try:
-            with open(file_path, 'rb') as f:
-                content = f.read()
-            
             self.send_response(200)
             self.send_header('Content-Type', MIME_TYPES.get(ext, 'application/octet-stream'))
-            self.send_header('Content-Length', len(content))
+            self.send_header('Content-Length', os.path.getsize(file_path))
             self.send_header('Cache-Control', 'max-age=3600')  # Cache for 1 hour
             self.end_headers()
-            self.wfile.write(content)
+            with open(file_path, 'rb') as f:
+                shutil.copyfileobj(f, self.wfile)
         except Exception as e:
             self.send_error(500, str(e))
     
@@ -436,29 +456,29 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 range_match = range_header.replace('bytes=', '').split('-')
                 start = int(range_match[0]) if range_match[0] else 0
                 end = int(range_match[1]) if range_match[1] else file_size - 1
-                
-                with open(file_path, 'rb') as f:
-                    f.seek(start)
-                    content = f.read(end - start + 1)
+                end = min(end, file_size - 1)  # Clamp to the real file size
+                if start > end:
+                    self.send_error(416, "Range Not Satisfiable")
+                    return
                 
                 self.send_response(206)
                 self.send_header('Content-Type', mime_type)
-                self.send_header('Content-Length', len(content))
+                self.send_header('Content-Length', end - start + 1)
                 self.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
                 self.send_header('Accept-Ranges', 'bytes')
                 self.end_headers()
-                self.wfile.write(content)
-            else:
-                # Serve full file
                 with open(file_path, 'rb') as f:
-                    content = f.read()
-                
+                    f.seek(start)
+                    _stream_range(f, self.wfile, end - start + 1)
+            else:
+                # Serve full file (streamed - videos can be many GB)
                 self.send_response(200)
                 self.send_header('Content-Type', mime_type)
-                self.send_header('Content-Length', len(content))
+                self.send_header('Content-Length', file_size)
                 self.send_header('Accept-Ranges', 'bytes')
                 self.end_headers()
-                self.wfile.write(content)
+                with open(file_path, 'rb') as f:
+                    shutil.copyfileobj(f, self.wfile)
         except Exception as e:
             self.send_error(500, str(e))
     

@@ -277,10 +277,7 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
     stdscr.attroff(curses.A_BOLD)
 
     # Check if there are active calculating directories in cache
-    is_scanning = False
-    with du_cache.calculating_dirs_lock:
-        if du_cache.calculating_dirs:
-            is_scanning = True
+    is_scanning = du_cache.is_scanning()
 
     total_size_str = humanize.naturalsize(total_size)
     spinner_char = SPINNER_FRAMES[spinner_frame]

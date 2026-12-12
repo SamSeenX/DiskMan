@@ -130,8 +130,10 @@ _COMPRESSION_BUILTIN_DEFAULTS = {
     # Video codec/sizing default to the smaller HEVC + capped-bitrate path
     # (Mac/modern-device optimized); 'u' is universal H.264 for TV/older
     # devices, 'w' is VP9/WebM. Older saved files without these keys migrate
-    # to these built-ins.
-    'video_codec': 'h', 'video_sizing': 'b', 'target_pct': 55,
+    # to these built-ins. target_pct stays at 75: 55 visibly softened
+    # detailed footage, and the bitrate floor in lib/video_compress.py
+    # already prevents over-compressing low-bitrate sources.
+    'video_codec': 'h', 'video_sizing': 'b', 'target_pct': 75,
     # Opt-in: keep video outputs that come out larger than the input
     # (e.g. HEVC→H.264 for a TV that can't play HEVC). Default off.
     'allow_larger': 'n',
@@ -217,25 +219,38 @@ def curses_main(stdscr):
 
     items = du_cache.scan_directory_tree(current_dir)
 
+    dirty = True # Force the first paint, then repaint only on changes
     while True:
         # Clear status message after 4 seconds
         if status_msg and time.time() - status_msg_time > 4:
             status_msg = None
+            dirty = True
 
         # Fetch updates from background task scans
         if du_cache.check_and_clear_update_flag():
             items = du_cache.scan_directory_tree(current_dir)
+            dirty = True
 
-        # Advance spinner animations
-        spinner_frame = (spinner_frame + 1) % len(SPINNER_FRAMES)
+        # Advance spinner animations only while background scans are running
+        if du_cache.is_scanning():
+            spinner_frame = (spinner_frame + 1) % len(SPINNER_FRAMES)
+            dirty = True
 
-        scroll_offset = draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, status_msg)
+        # Only repaint when something actually changed (idle loop otherwise)
+        if dirty:
+            scroll_offset = draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner_frame, status_msg)
+            dirty = False
 
         try:
             ch = stdscr.getch()
         except KeyboardInterrupt:
             du_cache.shutdown()
             break
+
+        if ch == -1: # No key within the timeout - nothing to handle or redraw
+            continue
+
+        dirty = True # Any key may change visible state; handlers below repaint
 
         if ch == ord('q') or ch == ord('Q'):
             du_cache.shutdown()
@@ -1221,6 +1236,18 @@ def print_exit_message():
 
 
 def main():
+    # `diskman --web` serves the browser dashboard instead of the TUI
+    if '--web' in sys.argv[1:]:
+        from lib.web_server import start_dashboard
+        du_cache.scan_directory_tree(os.getcwd())
+        try:
+            start_dashboard(du_cache, os.getcwd())
+        except KeyboardInterrupt:
+            pass
+        finally:
+            du_cache.shutdown()
+        return
+
     try:
         curses.wrapper(curses_main)
     except KeyboardInterrupt:

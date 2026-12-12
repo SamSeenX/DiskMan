@@ -10,22 +10,19 @@ import time
 import itertools
 import shutil
 
-# Check if required packages are installed
+# Required third-party packages (declared in requirements.txt / setup.py).
+# Fail with a clear message instead of silently pip-installing at import
+# (which is fragile and hostile to PEP 668 / externally-managed environments).
 try:
     import humanize
 except ImportError:
-    print("The 'humanize' package is required. Installing...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--break-system-packages", "humanize"])
-    import humanize
+    sys.exit("The 'humanize' package is required. Install it with: pip install -r requirements.txt")
 
 try:
     from colorama import init, Fore, Back, Style
-    init(autoreset=True)  # Initialize colorama
 except ImportError:
-    print("The 'colorama' package is required for colored output. Installing...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--break-system-packages", "colorama"])
-    from colorama import init, Fore, Back, Style
-    init(autoreset=True)  # Initialize colorama
+    sys.exit("The 'colorama' package is required. Install it with: pip install -r requirements.txt")
+init(autoreset=True)  # Initialize colorama
 
 # Global variable to control the spinner
 spinner_running = False
