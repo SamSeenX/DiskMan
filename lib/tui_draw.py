@@ -322,42 +322,49 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
     status_core = f"[ {total_size_str} │ {spinner_char} SCANNING... ]" if is_scanning else f"[ {total_size_str} │ ✓ SCAN COMPLETE ]"
     status_color = curses.color_pair(4) if is_scanning else curses.color_pair(3)
 
-    # Disk usage of the filesystem holding the scan: how full the disk is
-    # and how much of the used space this folder accounts for.
-    disk_full = disk_short = ''
-    try:
-        usage = shutil.disk_usage(du_cache.scan_root or current_dir)
-        if usage.total and usage.used:
-            used_pct = usage.used / usage.total * 100
-            folder_pct = total_size / usage.used * 100
-            folder_str = ('<0.1' if 0 < folder_pct < 0.1
-                          else f'{folder_pct:.1f}')
-            disk_full = (f"[ Disk {humanize.naturalsize(usage.used)}"
-                         f"/{humanize.naturalsize(usage.total)} ({used_pct:.0f}%)"
-                         f" │ {folder_str}% ]")
-            disk_short = f"[ {used_pct:.0f}% │ {folder_str}% ]"
-    except OSError:
-        pass
-
-    # Prefer the full disk segment, fall back to a short one, then none.
-    status_text = f"{status_core} {disk_full}".rstrip()
-    status_x = width - len(status_text) - 3
-    if status_x <= 35 and disk_short:
-        status_text = f"{status_core} {disk_short}"
-        status_x = width - len(status_text) - 3
-    if status_x <= 35:
-        status_text = status_core
-        status_x = width - len(status_text) - 3
+    # Row 1 right: current folder size + scan state.
+    status_x = width - len(status_core) - 3
     if status_x > 35: # Make sure it doesn't overlap title on very narrow screens
-        safe_addstr(1, status_x, status_text, status_color | curses.A_BOLD)
-    
-    # Path line inside header box
+        safe_addstr(1, status_x, status_core, status_color | curses.A_BOLD)
+
+    # Row 2 right: disk usage as its own line so the header stays readable
+    # on narrow terminals - how full the disk is and how much of the used
+    # space this folder accounts for. Hidden while scanning: the funny
+    # loading message owns that spot then.
+    disk_text = ''
+    if not is_scanning:
+        try:
+            usage = shutil.disk_usage(du_cache.scan_root or current_dir)
+            if usage.total and usage.used:
+                used_pct = usage.used / usage.total * 100
+                folder_pct = total_size / usage.used * 100
+                folder_str = ('<0.1' if 0 < folder_pct < 0.1
+                              else f'{folder_pct:.1f}')
+                for candidate in (
+                        f"[ Disk {humanize.naturalsize(usage.used)}"
+                        f"/{humanize.naturalsize(usage.total)} ({used_pct:.0f}%)"
+                        f" │ folder {folder_str}% ]",
+                        f"[ Disk {used_pct:.0f}% │ folder {folder_str}% ]"):
+                    if width - len(candidate) - 3 > 35:
+                        disk_text = candidate
+                        break
+        except OSError:
+            pass
+
+    # Path line inside header box (truncated to leave room for the disk line)
     safe_addstr(2, 2, "📁 ", curses.color_pair(1))
     max_path_len = width - 8
+    if disk_text:
+        max_path_len = min(max_path_len, width - len(disk_text) - 8)
+    if max_path_len < 20:  # Too narrow for both: keep the path readable
+        disk_text = ''
+        max_path_len = width - 8
     path_display = current_dir
     if len(path_display) > max_path_len:
         path_display = "..." + path_display[-max_path_len+3:]
     safe_addstr(2, 5, path_display, curses.color_pair(2) | curses.A_BOLD)
+    if disk_text:
+        safe_addstr(2, width - len(disk_text) - 3, disk_text, status_color)
 
     # Draw funny loading easter egg message if scanning
     if is_scanning and du_cache.scan_start_time is not None:
