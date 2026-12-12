@@ -8,6 +8,7 @@ import sys
 import shutil
 import subprocess
 from .utils import get_size, start_spinner, stop_spinner, is_hidden
+from .du_scan import get_single_dir_size
 
 # Actions for cache entries: 'clear' wipes the folder, 'open' only opens it
 # in the file manager so the user decides what to delete (Trash).
@@ -103,7 +104,8 @@ def scan_cache_folders():
         
         if os.path.exists(path):
             try:
-                size = get_size(path)
+                # du-based: one pass instead of stat-per-file via os.walk
+                size = get_single_dir_size(path)
                 results.append((path, name, description, size, True, action))
             except (OSError, PermissionError):
                 results.append((path, name, description, 0, True, action))

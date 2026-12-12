@@ -37,6 +37,7 @@ class CacheListTest(TempTreeMixin, unittest.TestCase):
         by_name = {r[1]: r for r in results}
         self.assertIn('.Trash', by_name)
         self.assertEqual(by_name['.Trash'][5], system_cache.ACTION_OPEN)
+        self.assertGreaterEqual(by_name['.Trash'][3], 4)
         # Everything that is not open-only is offered as clearable.
         for entry in results:
             if entry[1] != '.Trash':
