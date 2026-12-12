@@ -5,6 +5,7 @@ Provides efficient caching with filtering, sorting, and analysis capabilities.
 """
 import os
 import hashlib
+import threading
 from datetime import datetime, timedelta
 from .utils import is_hidden, start_spinner, stop_spinner, update_spinner_folder
 
@@ -35,6 +36,10 @@ class DirectoryCache:
         self.cache = {}        # {directory_path: [(name, size, is_dir, is_hidden, mtime), ...]}
         self.sizes = {}        # {path: size}
         self.mtimes = {}       # {path: modification_time}
+        # Guards self.sizes for readers while background workers write it.
+        # Readers iterate in place under this lock instead of copying the
+        # whole dict (which can hold millions of entries).
+        self.sizes_lock = threading.RLock()
         self.show_hidden = True
         self.sort_mode = 'size'  # 'size', 'name', 'date'
         self.filter_text = None
@@ -208,10 +213,11 @@ class DirectoryCache:
             return {}
         
         ext_sizes = {}
-        for path, size in self.sizes.copy().items():
-            if path.startswith(target) and path not in self.cache:  # Not a directory
-                ext = os.path.splitext(path)[1].lower() or 'no extension'
-                ext_sizes[ext] = ext_sizes.get(ext, 0) + size
+        with self.sizes_lock:
+            for path, size in self.sizes.items():
+                if path.startswith(target) and path not in self.cache:  # Not a directory
+                    ext = os.path.splitext(path)[1].lower() or 'no extension'
+                    ext_sizes[ext] = ext_sizes.get(ext, 0) + size
         
         # Sort by size
         return dict(sorted(ext_sizes.items(), key=lambda x: x[1], reverse=True)[:15])
@@ -244,15 +250,17 @@ class DirectoryCache:
         
         start_spinner("Finding duplicates...")
         
-        # Group by size (skip tiny files)
+        # Group by size under the lock (cheap dict ops only); hashing runs
+        # outside it so background workers are not blocked for minutes.
         size_groups = {}
-        for path, size in self.sizes.copy().items():
-            if path.startswith(target) and size >= min_size:
-                # Only consider files, not directories
-                if path not in self.cache:  # Not a directory
-                    if size not in size_groups:
-                        size_groups[size] = []
-                    size_groups[size].append(path)
+        with self.sizes_lock:
+            for path, size in self.sizes.items():
+                if path.startswith(target) and size >= min_size:
+                    # Only consider files, not directories
+                    if path not in self.cache:  # Not a directory
+                        if size not in size_groups:
+                            size_groups[size] = []
+                        size_groups[size].append(path)
         
         # Only keep groups with potential duplicates
         potential_dups = {k: v for k, v in size_groups.items() if len(v) > 1}
@@ -311,21 +319,24 @@ class DirectoryCache:
         start_spinner(f"Searching for '{search_text}'...")
         
         search_lower = search_text.lower()
+        matches = []
+        # Collect cheap name matches under the lock; syscalls after it.
+        with self.sizes_lock:
+            for path, size in self.sizes.items():
+                if not path.startswith(target):
+                    continue
+                name = os.path.basename(path)
+                if search_lower in name.lower():
+                    matches.append((path, name, size))
+
         results = []
-        
-        # Search through all cached paths
-        for path, size in self.sizes.copy().items():
-            if not path.startswith(target):
-                continue
-            
-            name = os.path.basename(path)
-            if search_lower in name.lower():
-                is_dir = os.path.isdir(path)
-                mtime = self.mtimes.get(path, 0)
-                is_hid = is_hidden(path)
-                # Get relative path from target
-                rel_path = os.path.dirname(path).replace(target, '.', 1)
-                results.append((path, name, size, is_dir, is_hid, mtime, rel_path))
+        for path, name, size in matches:
+            is_dir = os.path.isdir(path)
+            mtime = self.mtimes.get(path, 0)
+            is_hid = is_hidden(path)
+            # Get relative path from target
+            rel_path = os.path.dirname(path).replace(target, '.', 1)
+            results.append((path, name, size, is_dir, is_hid, mtime, rel_path))
         
         # Sort by size (largest first)
         results.sort(key=lambda x: x[2], reverse=True)
@@ -350,19 +361,24 @@ class DirectoryCache:
         if show_progress:
             start_spinner("Finding largest files...")
         
+        files = []
+        # Collect file entries under the lock (cheap ops); build the
+        # result tuples outside it.
+        with self.sizes_lock:
+            for path, size in self.sizes.items():
+                if not path.startswith(target):
+                    continue
+                # Only include files, not directories (directories are keys in self.cache)
+                if path not in self.cache:
+                    files.append((path, size))
+
         results = []
-        
-        # Get all files from cache (use cache dict to avoid os.path.isdir calls)
-        for path, size in self.sizes.copy().items():
-            if not path.startswith(target):
-                continue
-            # Only include files, not directories (directories are keys in self.cache)
-            if path not in self.cache:
-                name = os.path.basename(path)
-                mtime = self.mtimes.get(path, 0)
-                is_hid = is_hidden(path)
-                rel_path = os.path.dirname(path).replace(target, '.', 1)
-                results.append((path, name, size, is_hid, mtime, rel_path))
+        for path, size in files:
+            name = os.path.basename(path)
+            mtime = self.mtimes.get(path, 0)
+            is_hid = is_hidden(path)
+            rel_path = os.path.dirname(path).replace(target, '.', 1)
+            results.append((path, name, size, is_hid, mtime, rel_path))
         
         # Sort by size (largest first)
         results.sort(key=lambda x: x[2], reverse=True)

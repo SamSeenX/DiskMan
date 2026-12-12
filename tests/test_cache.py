@@ -81,6 +81,34 @@ class DirectoryCacheTest(TempTreeMixin, unittest.TestCase):
         self.assertEqual(stats['.bin'], 155)
         self.assertEqual(stats['.txt'], 10)
 
+    def test_readers_survive_concurrent_size_writes(self):
+        import threading
+        cache, _ = self._scan()
+        stop = threading.Event()
+
+        def mutate():
+            i = 0
+            while not stop.is_set():
+                with cache.sizes_lock:
+                    cache.sizes[f'/mut/{i % 50}'] = i
+                    cache.sizes.pop(f'/mut/{(i + 25) % 50}', None)
+                i += 1
+
+        thread = threading.Thread(target=mutate)
+        thread.start()
+        try:
+            with mock.patch('lib.cache.start_spinner'), \
+                    mock.patch('lib.cache.stop_spinner'), \
+                    mock.patch('lib.cache.update_spinner_folder'):
+                for _ in range(50):
+                    cache.get_extension_stats(self.tmp)
+                    cache.get_largest_files(self.tmp)
+                    cache.search_files('file', self.tmp)
+                    cache.find_duplicates(self.tmp)
+        finally:
+            stop.set()
+            thread.join()
+
 
 if __name__ == '__main__':
     unittest.main()

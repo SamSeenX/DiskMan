@@ -11,8 +11,9 @@ class ScanTaskMixin:
 
     def _finish_task(self, p, subtree):
         sz = subtree.get(p, 0)
-        for d, s in subtree.items():
-            self.sizes[d] = s
+        with self.sizes_lock:
+            for d, s in subtree.items():
+                self.sizes[d] = s
         with self.calculating_dirs_lock:
             for d in subtree:
                 self.calculating_dirs.discard(d)
@@ -23,7 +24,8 @@ class ScanTaskMixin:
 
     def _refresh_lists(self, p, subtree, sz):
         target_dir = os.path.dirname(p)
-        with self.cache_updated_lock:
+        # Lock order is always cache_updated -> sizes (see _finish_task).
+        with self.cache_updated_lock, self.sizes_lock:
             changed_visible = False
             # Refresh cached listings inside the subtree: -1 placeholders
             # become real and stale values are replaced.

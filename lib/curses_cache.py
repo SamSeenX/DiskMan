@@ -84,15 +84,17 @@ class CursesDirectoryCache(ScanTaskMixin, DirectoryCache):
 
     def _dir_size_or_schedule(self, path, mtime, needs_size_calc):
         """Size for a directory child: memory, then scan_db, else schedule."""
-        if path in self.sizes and self.sizes[path] >= 0:
-            return self.sizes[path]
+        with self.sizes_lock:
+            if path in self.sizes and self.sizes[path] >= 0:
+                return self.sizes[path]
         size, fresh = -1, False
         db = self.scan_db
         if db is not None:
             hit = db.load({path: mtime}).get(path)
             if hit is not None:
                 size, fresh = hit
-                self.sizes[path] = size  # show the old size while recomputing
+                with self.sizes_lock:
+                    self.sizes[path] = size  # show the old size while recomputing
         if not fresh:
             with self.calculating_dirs_lock:
                 if (path not in self.calculating_dirs
@@ -126,7 +128,8 @@ class CursesDirectoryCache(ScanTaskMixin, DirectoryCache):
                         size = self._dir_size_or_schedule(path, mtime, needs_size_calc)
                     else:
                         size = stat.st_size
-                        self.sizes[path] = size
+                        with self.sizes_lock:
+                            self.sizes[path] = size
 
                     self.mtimes[path] = mtime
                     items.append((name, size, is_dir, is_hid, mtime))
@@ -136,7 +139,8 @@ class CursesDirectoryCache(ScanTaskMixin, DirectoryCache):
             pass
 
         self.cache[self.scan_root] = self._apply_filters_and_sort(items)
-        self.sizes[self.scan_root] = sum(item[1] for item in items if item[1] >= 0)
+        with self.sizes_lock:
+            self.sizes[self.scan_root] = sum(item[1] for item in items if item[1] >= 0)
 
         for path in needs_size_calc:
             def make_task(p):
