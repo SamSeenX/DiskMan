@@ -12,7 +12,8 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
-from lib import web_server
+from lib.web import state, thumbs
+from lib.web.handler import DashboardHandler
 from lib.curses_cache import du_cache
 
 
@@ -28,13 +29,13 @@ class WebServerTest(unittest.TestCase):
         with open(self.outside, 'wb') as f:
             f.write(b'y' * 20)
 
-        self._old_cache, self._old_dir = web_server._cache, web_server._current_dir
-        self._old_token = web_server._auth_token
+        self._old_cache, self._old_dir = state._cache, state._current_dir
+        self._old_token = state._auth_token
         du_cache.scan_directory_tree(self.root)
-        web_server._cache = du_cache
-        web_server._current_dir = self.root
-        web_server._auth_token = 'test-token'
-        self.server = ThreadingHTTPServer(('localhost', 0), web_server.DashboardHandler)
+        state._cache = du_cache
+        state._current_dir = self.root
+        state._auth_token = 'test-token'
+        self.server = ThreadingHTTPServer(('localhost', 0), DashboardHandler)
         self.base = f'http://localhost:{self.server.server_address[1]}'
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -42,8 +43,8 @@ class WebServerTest(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        web_server._cache, web_server._current_dir = self._old_cache, self._old_dir
-        web_server._auth_token = self._old_token
+        state._cache, state._current_dir = self._old_cache, self._old_dir
+        state._auth_token = self._old_token
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -106,8 +107,8 @@ class WebServerTest(unittest.TestCase):
             return b'JPEGDATA'
 
         url = '/api/thumbnail?path=' + urllib.parse.quote(img)
-        with mock.patch.object(web_server, 'THUMB_DIR', os.path.join(self.tmp, 'thumbs')), \
-                mock.patch.object(web_server, '_render_thumbnail', side_effect=fake_render):
+        with mock.patch.object(thumbs, 'THUMB_DIR', os.path.join(self.tmp, 'thumbs')), \
+                mock.patch.object(thumbs, '_render_thumbnail', side_effect=fake_render):
             for _ in range(2):
                 with self._get(url) as resp:
                     self.assertEqual(resp.read(), b'JPEGDATA')
