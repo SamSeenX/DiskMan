@@ -19,8 +19,6 @@ MACOS_CACHE_PATHS = [
     ("~/Library/Caches", "App Caches - Application cache data"),
     ("~/Library/Logs", "System Logs - Application log files"),
     ("~/Library/Application Support/Google/Chrome/Default/Cache", "Chrome Cache"),
-    ("~/Library/Application Support/Firefox/Profiles", "Firefox Cache/Profiles"),
-    ("~/Library/Safari", "Safari Data"),
     ("~/Library/Containers/com.apple.Safari/Data/Library/Caches", "Safari Cache"),
     ("~/.npm", "NPM Cache - Node.js packages"),
     ("~/.yarn/cache", "Yarn Cache - Node.js packages"),
@@ -33,14 +31,17 @@ MACOS_CACHE_PATHS = [
     ("~/Library/Application Support/Slack/Cache", "Slack Cache"),
     ("~/Library/Application Support/Discord/Cache", "Discord Cache"),
     ("~/Library/Application Support/Spotify/PersistentCache", "Spotify Cache"),
-    ("~/.docker", "Docker Data"),
     ("/tmp", "System Temp - Temporary files"),
     ("~/.Trash", "Trash - Files pending deletion"),
 ]
 
 # Entries that must never be wiped by the cleaner: they hold user files.
 # Selecting one opens it in the file manager so the user decides.
-OPEN_ONLY_TEMPLATES = {"~/.Trash", "~/.local/share/Trash"}
+OPEN_ONLY_TEMPLATES = {
+    "~/.Trash",
+    "~/.local/share/Trash",
+    "~/Library/Developer/Xcode/Archives",
+}
 
 # Windows cache locations
 WINDOWS_CACHE_PATHS = [
@@ -48,7 +49,6 @@ WINDOWS_CACHE_PATHS = [
     ("%LOCALAPPDATA%\\Temp", "Local Temp"),
     ("%LOCALAPPDATA%\\Microsoft\\Windows\\INetCache", "Internet Cache"),
     ("%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Cache", "Chrome Cache"),
-    ("%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles", "Firefox Cache"),
     ("%LOCALAPPDATA%\\npm-cache", "NPM Cache"),
     ("%APPDATA%\\Code\\Cache", "VS Code Cache"),
     ("C:\\Windows\\Temp", "System Temp"),
@@ -65,7 +65,6 @@ LINUX_CACHE_PATHS = [
     ("~/.gradle/caches", "Gradle Cache"),
     ("~/.m2/repository", "Maven Cache"),
     ("~/.config/google-chrome/Default/Cache", "Chrome Cache"),
-    ("~/.mozilla/firefox", "Firefox Data"),
     ("~/.config/Code/Cache", "VS Code Cache"),
 ]
 
