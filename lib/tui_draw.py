@@ -328,23 +328,23 @@ def draw_screen(stdscr, current_dir, items, selected_idx, scroll_offset, spinner
         safe_addstr(1, status_x, status_core, status_color | curses.A_BOLD)
 
     # Row 2 right: disk usage as its own line so the header stays readable
-    # on narrow terminals - how full the disk is and how much of the used
-    # space this folder accounts for. Hidden while scanning: the funny
+    # on narrow terminals - free space left on the disk and how much of the
+    # used space this folder accounts for. Hidden while scanning: the funny
     # loading message owns that spot then.
     disk_text = ''
     if not is_scanning:
         try:
             usage = shutil.disk_usage(du_cache.scan_root or current_dir)
             if usage.total and usage.used:
-                used_pct = usage.used / usage.total * 100
+                free_str = humanize.naturalsize(usage.free)
+                free_pct = usage.free / usage.total * 100
                 folder_pct = total_size / usage.used * 100
                 folder_str = ('<0.1' if 0 < folder_pct < 0.1
                               else f'{folder_pct:.1f}')
                 for candidate in (
-                        f"[ Disk {humanize.naturalsize(usage.used)}"
-                        f"/{humanize.naturalsize(usage.total)} ({used_pct:.0f}%)"
+                        f"[ Free {free_str}/{humanize.naturalsize(usage.total)}"
                         f" │ folder {folder_str}% ]",
-                        f"[ Disk {used_pct:.0f}% │ folder {folder_str}% ]"):
+                        f"[ Free {free_pct:.0f}% │ folder {folder_str}% ]"):
                     if width - len(candidate) - 3 > 35:
                         disk_text = candidate
                         break
