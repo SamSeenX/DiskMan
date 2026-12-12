@@ -90,6 +90,10 @@ class WebServerTest(unittest.TestCase):
             html = resp.read().decode()
         self.assertIn("const TOKEN = 'test-token';", html)
         self.assertNotIn('__DISKMAN_TOKEN__', html)
+        # Pagination UI is wired in.
+        self.assertIn('id="pager"', html)
+        self.assertIn('function renderPager', html)
+        self.assertIn('function goToPage', html)
 
     def test_thumbnail_rendered_once_then_cached(self):
         img = os.path.join(self.root, 'pic.png')

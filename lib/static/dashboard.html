@@ -423,6 +423,37 @@
             overflow-y: auto;
         }
 
+        .pager {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            padding: 8px;
+        }
+
+        .pager:empty {
+            display: none;
+        }
+
+        .pager-btn {
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            padding: 4px 12px;
+            cursor: pointer;
+        }
+
+        .pager-btn:disabled {
+            opacity: 0.4;
+            cursor: default;
+        }
+
+        .pager-info {
+            color: var(--text-secondary);
+            font-size: 13px;
+        }
+
         .item-row {
             display: flex;
             align-items: center;
@@ -1195,6 +1226,7 @@
             <div class="items-list" id="items-list">
                 <div class="loading"><span class="spinner"></span>Loading...</div>
             </div>
+            <div class="pager" id="pager"></div>
         </div>
     </main>
 
@@ -1273,8 +1305,9 @@
 
         // Fetch folder data; the server scans uncached paths in the
         // background and answers {"status": "scanning"}, so poll until done.
-        async function apiFolder(path) {
-            const url = path ? `/folder?path=${encodeURIComponent(path)}` : '/folder';
+        async function apiFolder(path, page = 1) {
+            let url = path ? `/folder?path=${encodeURIComponent(path)}` : '/folder';
+            if (page > 1) url += `&page=${page}`;
             const deadline = Date.now() + 10 * 60 * 1000;
             let data = await api(url);
             while (data && data.status === 'scanning' && Date.now() < deadline) {
@@ -1319,6 +1352,7 @@
 
             // Update items list
             renderItemsList(data.children);
+            renderPager(data);
 
             // Update item count
             document.getElementById('item-count').textContent =
@@ -1328,6 +1362,27 @@
             renderStats(data);
             loadExtensions(data.path);
             loadTopFiles(data.path);
+        }
+
+        // Pagination
+        function renderPager(data) {
+            const el = document.getElementById('pager');
+            if (!data.total_pages || data.total_pages <= 1) {
+                el.innerHTML = '';
+                return;
+            }
+            el.innerHTML = `
+                <button class="pager-btn" ${data.page <= 1 ? 'disabled' : ''} onclick="goToPage(${data.page - 1})">‹ Prev</button>
+                <span class="pager-info">Page ${data.page} / ${data.total_pages} · ${data.total_children} items</span>
+                <button class="pager-btn" ${data.page >= data.total_pages ? 'disabled' : ''} onclick="goToPage(${data.page + 1})">Next ›</button>`;
+        }
+
+        async function goToPage(page) {
+            const data = await apiFolder(currentPath, page);
+            if (data && !data.error) {
+                renderFolder(data);
+                document.getElementById('items-list').scrollTop = 0;
+            }
         }
 
         // Breadcrumb
