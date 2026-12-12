@@ -4,6 +4,7 @@ import time
 import unittest
 
 from lib.curses_cache import CursesDirectoryCache
+from lib.scan_db import ScanDB
 from tests.helpers import TempTreeMixin
 
 
@@ -59,6 +60,41 @@ class CursesCacheOnePassTest(TempTreeMixin, unittest.TestCase):
     def test_worker_count_bounded(self):
         expected = min(8, os.cpu_count() or 2)
         self.assertEqual(len(self.cache.workers), expected)
+
+    def test_scan_db_warm_start_and_staleness(self):
+        tree = os.path.realpath(os.path.join(self.tmp, 'tree'))
+        sub = os.path.join(tree, 'a', 'sub')
+        os.makedirs(sub)
+        with open(os.path.join(sub, 'deep.bin'), 'wb') as f:
+            f.write(b'x' * 400)
+        root = os.path.realpath(tree)
+        db_path = os.path.join(self.tmp, 'state', 'scan.sqlite')
+
+        first = CursesDirectoryCache(scan_db=ScanDB(db_path))
+        first.scan_directory_tree(root)
+        deadline = time.time() + 10
+        while first.is_scanning() and time.time() < deadline:
+            time.sleep(0.02)
+        first.shutdown()
+
+        second = CursesDirectoryCache(scan_db=ScanDB(db_path))
+        self.addCleanup(second.shutdown)
+        items = second.scan_directory_tree(root)
+        by_name = {i[0]: i[1] for i in items}
+        self.assertGreaterEqual(by_name['a'], 400)
+        self.assertFalse(second.is_scanning(), 'warm start scheduled a rescan')
+
+        # Changing a deep file makes sub stale: its old size is shown while
+        # a background pass recomputes it.
+        with open(os.path.join(sub, 'new.bin'), 'wb') as f:
+            f.write(b'y' * 5000)
+        items = second.scan_directory_tree(os.path.join(root, 'a'))
+        shown = {i[0]: i[1] for i in items}['sub']
+        self.assertTrue(second.is_scanning())
+        deadline = time.time() + 10
+        while second.is_scanning() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertGreater(second.sizes[sub], shown)
 
 
 if __name__ == '__main__':
