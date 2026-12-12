@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diskman"
+version = "4.2.4"
+description = "DiskMan - Advanced Disk Space Analyzer (curses TUI + web dashboard)"
+readme = "README.md"
+requires-python = ">=3.7"
+license = {text = "MIT"}
+authors = [{name = "SamSeen"}]
+dependencies = [
+    "colorama",
+    "humanize",
+    "send2trash",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+
+[project.scripts]
+diskman = "DiskMan:main"
+
+[project.urls]
+Homepage = "https://github.com/SamSeenX/DiskMan"
+
+[tool.setuptools]
+py-modules = ["DiskMan"]
+
+[tool.setuptools.packages.find]
+include = ["lib*"]
+
+[tool.setuptools.package-data]
+lib = ["static/*"]
