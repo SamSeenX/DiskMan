@@ -90,6 +90,31 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("const TOKEN = 'test-token';", html)
         self.assertNotIn('__DISKMAN_TOKEN__', html)
 
+    def test_thumbnail_rendered_once_then_cached(self):
+        img = os.path.join(self.root, 'pic.png')
+        with open(img, 'wb') as f:
+            f.write(b'fake-png-bytes')
+        calls = []
+
+        def fake_render(p):
+            calls.append(p)
+            return b'JPEGDATA'
+
+        url = '/api/thumbnail?path=' + urllib.parse.quote(img)
+        with mock.patch.object(web_server, 'THUMB_DIR', os.path.join(self.tmp, 'thumbs')), \
+                mock.patch.object(web_server, '_render_thumbnail', side_effect=fake_render):
+            for _ in range(2):
+                with self._get(url) as resp:
+                    self.assertEqual(resp.read(), b'JPEGDATA')
+                    self.assertEqual(resp.headers.get('Content-Type'), 'image/jpeg')
+            self.assertEqual(len(calls), 1)
+            # A changed mtime invalidates the cache entry.
+            st = os.stat(img)
+            os.utime(img, (st.st_atime, st.st_mtime + 10))
+            with self._get(url) as resp:
+                resp.read()
+            self.assertEqual(len(calls), 2)
+
     def test_uncached_folder_scans_in_background(self):
         other = os.path.realpath(os.path.join(self.tmp, 'other'))
         os.makedirs(other)

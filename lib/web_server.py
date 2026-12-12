@@ -3,6 +3,8 @@
 Web Dashboard Server for DiskMan.
 Provides a full-featured web interface for disk analysis.
 """
+import hashlib
+import io
 import os
 import json
 import secrets
@@ -18,6 +20,9 @@ _cache = None
 _current_dir = None
 # Per-session token required on POST endpoints (set in start_dashboard).
 _auth_token = None
+# Disk cache for generated thumbnails (keyed by path + mtime).
+THUMB_DIR = os.path.join(os.path.expanduser('~'), '.diskman', 'thumbs')
+THUMB_MAX = 400
 # Paths currently being scanned in the background (see get_folder_data).
 _scanning = set()
 _scanning_lock = threading.Lock()
@@ -405,6 +410,56 @@ def do_clear_cache(path):
     return clear_folder(path)
 
 
+def _render_thumbnail(file_path):
+    """JPEG thumbnail bytes for file_path, or None when it can't be rendered."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(file_path) as img:
+            img.thumbnail((THUMB_MAX, THUMB_MAX))
+            if img.mode != 'RGB':
+                img = img.convert('RGB')
+            out = io.BytesIO()
+            img.save(out, 'JPEG', quality=85)
+            return out.getvalue()
+    except Exception:
+        return None  # SVG, corrupt image, etc. - stream the original instead.
+
+
+def _cached_thumbnail(file_path):
+    """Cached JPEG thumbnail for file_path, or None.
+
+    Keyed by realpath + mtime + size under THUMB_DIR, so a changed file
+    regenerates and unchanged files render once across requests.
+    """
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return None
+    key = f'{os.path.realpath(file_path)}|{st.st_mtime_ns}|{st.st_size}'
+    cache_path = os.path.join(
+        THUMB_DIR, hashlib.sha1(key.encode()).hexdigest() + '.jpg')
+    try:
+        with open(cache_path, 'rb') as f:
+            return f.read()
+    except OSError:
+        pass
+    data = _render_thumbnail(file_path)
+    if data is None:
+        return None
+    try:
+        os.makedirs(THUMB_DIR, exist_ok=True)
+        tmp = f'{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp'
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass  # Cache is best-effort; still serve the rendered bytes.
+    return data
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     """HTTP request handler for the dashboard."""
     
@@ -469,6 +524,20 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         ext = os.path.splitext(file_path)[1].lower()
         if ext not in IMAGE_EXTENSIONS:
             self.send_error(400, "Not an image file")
+            return
+        
+        # Serve a cached thumbnail when one can be rendered.
+        thumb = _cached_thumbnail(file_path)
+        if thumb is not None:
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/jpeg')
+                self.send_header('Content-Length', len(thumb))
+                self.send_header('Cache-Control', 'max-age=3600')
+                self.end_headers()
+                self.wfile.write(thumb)
+            except BrokenPipeError:
+                pass
             return
         
         # Serve the file (streamed - thumbnails can still be large)
