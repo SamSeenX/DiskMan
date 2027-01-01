@@ -1,7 +1,7 @@
 class Diskman < Formula
   include Language::Python::Virtualenv
 
-  desc "DiskMan V3 - Enhanced Disk Space Analyzer"
+  desc "DiskMan V4 - Advanced Disk Space Analyzer"
   homepage "https://github.com/SamSeenX/DiskMan"
   url "https://github.com/SamSeenX/DiskMan/archive/refs/tags/v4.3.0-curses.tar.gz"
   sha256 "edd00bd0f5b5664648c5e0f1fb5213180ff8492481e076a40a226bcddb137865"
@@ -42,7 +42,7 @@ class Diskman < Formula
   def caveats
     <<~EOS
       ----------------------------------------------------------------------
-      🎉 DiskMan V3 Installed Successfully! 🎉
+      🎉 DiskMan V4 Installed Successfully! 🎉
       ----------------------------------------------------------------------
       
       🚀 To run DiskMan, just type:

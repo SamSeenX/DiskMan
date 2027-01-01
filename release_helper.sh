@@ -8,8 +8,10 @@ set -e  # Exit on error
 echo "🚀 Starting DiskMan Release Process..."
 echo ""
 
-# 1. Get current version - more robust extraction
-current_version=$(grep -m1 '__version__' lib/tui_draw.py | sed 's/.*"\([^"]*\)".*/\1/')
+# 1. Get current version from lib/tui/constants.py
+VERSION_FILE="lib/tui/constants.py"
+PYPROJECT_FILE="pyproject.toml"
+current_version=$(grep -m1 '__version__' "$VERSION_FILE" | sed 's/.*"\([^"]*\)".*/\1/')
 echo "Current version: $current_version"
 
 # 2. Ask for new version
@@ -19,25 +21,26 @@ if [ -n "$new_version" ] && [ "$new_version" != "$current_version" ]; then
     echo ""
     echo "Updating version to $new_version..."
     
-    # Update lib/tui_draw.py - use exact pattern matching
-    sed -i '' 's/__version__ = "'$current_version'"/__version__ = "'$new_version'"/' lib/tui_draw.py
+    # Update lib/tui/constants.py
+    sed -i '' "s/__version__ = \"$current_version\"/__version__ = \"$new_version\"/" "$VERSION_FILE"
     
     # Verify the update worked
-    updated_version=$(grep -m1 '__version__' lib/tui_draw.py | sed 's/.*"\([^"]*\)".*/\1/')
+    updated_version=$(grep -m1 '__version__' "$VERSION_FILE" | sed 's/.*"\([^"]*\)".*/\1/')
     if [ "$updated_version" != "$new_version" ]; then
-        echo "❌ ERROR: Failed to update lib/tui_draw.py"
+        echo "❌ ERROR: Failed to update $VERSION_FILE"
         exit 1
     fi
-    echo "  ✓ Updated lib/tui_draw.py"
+    echo "  ✓ Updated $VERSION_FILE"
     
-    # Update setup.py
-    if [ -f "setup.py" ]; then
-        sed -i '' 's/version="'$current_version'"/version="'$new_version'"/' setup.py
-        echo "  ✓ Updated setup.py"
+    # Update pyproject.toml (strip any -suffix for PEP 440 compatibility)
+    if [ -f "$PYPROJECT_FILE" ]; then
+        pep440_version="${new_version%%-*}"
+        sed -i '' "s/^version = \".*\"/version = \"$pep440_version\"/" "$PYPROJECT_FILE"
+        echo "  ✓ Updated $PYPROJECT_FILE ($pep440_version)"
     fi
     
     # Commit changes
-    git add lib/tui_draw.py setup.py
+    git add "$VERSION_FILE" "$PYPROJECT_FILE"
     git commit -m "Bump version to $new_version"
     echo "  ✓ Committed changes"
     
@@ -50,9 +53,9 @@ echo ""
 echo "Creating git tag v$current_version..."
 if git rev-parse "v$current_version" >/dev/null 2>&1; then
     echo "  Tag already exists. Force updating..."
-    git tag -f "v$current_version"
+    git tag -af "v$current_version" -m "Release v$current_version"
 else
-    git tag "v$current_version"
+    git tag -a "v$current_version" -m "Release v$current_version"
 fi
 
 # 4. Push to GitHub
@@ -76,6 +79,10 @@ echo "✅ Release v$current_version published!"
 echo "🔗 URL: $tarball_url"
 echo "🔑 SHA256: $sha256"
 echo "--------------------------------------------------------"
+
+# Update local brew/diskman.rb template
+sed -i '' "s|^  url \".*\"|  url \"$tarball_url\"|g" brew/diskman.rb
+sed -i '' "s|^  sha256 \".*\"|  sha256 \"$sha256\"|g" brew/diskman.rb
 
 # 6. Update Homebrew Tap
 TAP_DIR="../homebrew-apps"

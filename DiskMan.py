@@ -35,8 +35,25 @@ def print_exit_message():
 
 
 def main():
+    args = sys.argv[1:]
+
+    if '-h' in args or '--help' in args:
+        from lib.tui.constants import __version__
+        print(f"DiskMan V4 ({__version__}) - Advanced Disk Space Analyzer")
+        print("\nUsage:")
+        print("  diskman            Launch the interactive curses TUI")
+        print("  diskman --web      Launch the web dashboard")
+        print("  diskman --version  Show version and exit")
+        print("  diskman --help     Show this help message and exit")
+        return
+
+    if '-v' in args or '--version' in args:
+        from lib.tui.constants import __version__
+        print(f"DiskMan {__version__}")
+        return
+
     # `diskman --web` serves the browser dashboard instead of the TUI
-    if '--web' in sys.argv[1:]:
+    if '--web' in args:
         from lib.web_server import start_dashboard
         du_cache.scan_directory_tree(os.getcwd())
         try:
