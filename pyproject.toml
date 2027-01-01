@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diskman"
-version = "4.2.4"
+version = "4.3.0"
 description = "DiskMan - Advanced Disk Space Analyzer (curses TUI + web dashboard)"
 readme = "README.md"
 requires-python = ">=3.7"
