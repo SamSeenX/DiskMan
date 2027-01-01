@@ -3,8 +3,8 @@ class Diskman < Formula
 
   desc "DiskMan V4 - Advanced Disk Space Analyzer"
   homepage "https://github.com/SamSeenX/DiskMan"
-  url "https://github.com/SamSeenX/DiskMan/archive/refs/tags/v4.3.0-curses.tar.gz"
-  sha256 "edd00bd0f5b5664648c5e0f1fb5213180ff8492481e076a40a226bcddb137865"
+  url "https://github.com/SamSeenX/DiskMan/archive/refs/tags/v4.3.1-curses.tar.gz"
+  sha256 "385682fbd76f57cd77ac699592ea67b9f93899fe094e8229b5eb98180ea7a376"
   license "MIT"
 
   depends_on "python@3.11"
